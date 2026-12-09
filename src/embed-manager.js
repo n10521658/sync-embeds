@@ -1,6 +1,8 @@
 const { Component, WorkspaceLeaf, MarkdownView, setIcon } = require('obsidian');
 const ViewportController = require('./viewport-controller');
 const DynamicPaths = require('./dynamic-paths');
+const FoldState = require('./fold-state');
+const { toEmbedLine, toCssLength } = require('./sync-links');
 
 // How deep sync embeds may nest inside one another before we stop.
 const MAX_EMBED_DEPTH = 4;
@@ -12,6 +14,7 @@ class EmbedManager {
         this.activeEmbeds = new Set();
         this.viewportController = new ViewportController(plugin);
         this.dynamicPaths = new DynamicPaths(plugin);
+        this.foldState = new FoldState(plugin);
     }
 
     cleanup() {
@@ -36,13 +39,80 @@ class EmbedManager {
         return null;
     }
 
-    async processSyncBlock(source, el, ctx) {
-        el.empty();
+    createSyncContainer(el) {
         const syncContainer = el.createDiv('sync-container');
-
         syncContainer.style.setProperty('--sync-embed-height', this.plugin.settings.embedHeight);
         syncContainer.style.setProperty('--sync-max-height', this.plugin.settings.maxEmbedHeight);
         syncContainer.style.setProperty('--sync-gap', this.plugin.settings.gapBetweenEmbeds);
+        return syncContainer;
+    }
+
+    /**
+     * Render one inline sync link — `![[Note{sync-embed:true}]]` written anywhere in a
+     * note rather than inside a ```sync block — into `host`.
+     *
+     * `host` must end up in the document: the nesting chain and the canvas edge label
+     * context are both read off its ancestors, so rendering waits until it is attached.
+     *
+     * Inside a canvas edge label, {width:n,height:m} size the embed's box (bare numbers
+     * are pixels); the box scrolls when the content is larger.
+     */
+    async renderInlineEmbed(inner, host, ctx, { selfInfo = null, ordinal = 0 } = {}) {
+        for (let frames = 0; !host.isConnected; frames++) {
+            if (frames > 120) return; // never attached (rendered off-screen and dropped)
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+
+        const rawLine = toEmbedLine(inner);
+        const parsed = this.parseEmbedOptions(rawLine);
+        const options = parsed.options;
+
+        const edgeLabel = host.closest('.canvas-path-label');
+        if (edgeLabel) {
+            host.addClass('sync-edge-host');
+            edgeLabel.addClass('sync-edge-label');
+            const width = toCssLength(options.width) || '400px';
+            const height = toCssLength(options.height);
+            host.style.width = width;
+            if (height) host.style.height = height;
+            // Advanced Canvas' markdown labels cap their own box with these.
+            edgeLabel.style.setProperty('--ac-markdown-label-max-width', width);
+            edgeLabel.style.setProperty('--ac-markdown-label-max-height', height || 'none');
+            // The box itself is sized here, so the embed inside must not apply them again.
+            delete options.width;
+            delete options.height;
+            this.isolateFromCanvas(host);
+        }
+
+        const syncContainer = this.createSyncContainer(host);
+        syncContainer.addClass('sync-inline');
+        if (options.seamless === true) syncContainer.addClass('sync-seamless');
+        else if (options.box === false) syncContainer.addClass('sync-no-box');
+
+        await this.processEmbed(parsed, syncContainer, ctx, false, selfInfo, this.readEmbedChain(host), {
+            rawLine,
+            ordinal
+        });
+    }
+
+    /**
+     * A canvas edge label selects its edge (or enters label editing) on click, and the
+     * canvas pans/zooms on pointer and wheel events. Keep all of that out of an embed
+     * living inside a label so its editor can be used normally. Ctrl/Cmd+wheel still
+     * reaches the canvas, so zooming over a label keeps working.
+     */
+    isolateFromCanvas(host) {
+        for (const type of ['click', 'dblclick', 'pointerdown', 'mousedown', 'contextmenu']) {
+            host.addEventListener(type, (event) => event.stopPropagation());
+        }
+        host.addEventListener('wheel', (event) => {
+            if (!event.ctrlKey && !event.metaKey) event.stopPropagation();
+        }, { passive: true });
+    }
+
+    async processSyncBlock(source, el, ctx) {
+        el.empty();
+        const syncContainer = this.createSyncContainer(el);
 
         const embedLines = source.split('\n')
             .map(line => line.trim())
@@ -73,8 +143,15 @@ class EmbedManager {
         // Which embeds we are already nested inside, to stop cycles across notes.
         const chain = this.readEmbedChain(el);
 
+        // Which repeat of its own link each embed is, so two sync blocks pointing at the
+        // same note keep separate fold state instead of overwriting each other's.
+        const ordinals = this.foldState.assignOrdinals(embedLines, selfInfo);
+
         for (let i = 0; i < parsedEmbeds.length; i++) {
-            await this.processEmbed(parsedEmbeds[i], syncContainer, ctx, i > 0, selfInfo, chain);
+            await this.processEmbed(parsedEmbeds[i], syncContainer, ctx, i > 0, selfInfo, chain, {
+                rawLine: embedLines[i],
+                ordinal: ordinals[i]
+            });
         }
 
         setTimeout(() => { syncContainer.style.minHeight = ''; }, 100);
@@ -121,6 +198,11 @@ class EmbedManager {
      *
      * Every replacement also hides the source marker, otherwise the original and the
      * replacement both render.
+     *
+     * {marker-indent:±N} re-nests every list line in the embed by N whole list
+     * levels, floored at the top level.
+     *
+     * {block-ids:false} hides the trailing ^blockid of every block in the embed.
      */
     applyMarkerOptions(embedContainer, options) {
         const marker = options.marker;
@@ -140,9 +222,71 @@ class EmbedManager {
             }
         }
 
-        // {indent:2em} pushes the marker (and the text hanging off it) further in.
-        if (options.indent) {
-            embedContainer.style.setProperty('--sync-marker-indent', options.indent);
+        // {marker-indent:1} / {marker-indent:-1} re-nest the list lines by whole
+        // levels. The floor at the top level is applied per line in CSS, since how
+        // far a line may move out depends on how deep it already sits.
+        const markerIndent = options['marker-indent'];
+        if (/^[+-]?\d+$/.test(String(markerIndent).trim())) {
+            const levels = parseInt(markerIndent, 10);
+            if (levels !== 0) {
+                embedContainer.addClass('sync-marker-indent');
+                embedContainer.style.setProperty('--sync-marker-shift', String(levels));
+            }
+        }
+
+        // {block-ids:false} hides the ^blockid tags the embedded blocks carry.
+        if (options['block-ids'] === false) {
+            embedContainer.addClass('sync-hide-block-ids');
+        }
+    }
+
+    /**
+     * Measure the width of a {marker:...} text replacement and publish it as
+     * --sync-marker-text-width.
+     *
+     * The replacement is drawn by a pseudo-element, so its width can't be read back
+     * from the DOM — but the hanging-indent rule in styles.css needs it to know where
+     * the wrapped lines of the item should sit. Measure the same string in the
+     * editor's own font instead, using a probe parked outside .cm-content so
+     * CodeMirror's DOM observer never sees it.
+     */
+    measureMarkerText(embedData, text, attempts = 0) {
+        const { view, containerEl } = embedData;
+        if (!containerEl?.isConnected || !view?.containerEl) return;
+
+        // Measure in the font of a line that actually carries a marker — the first
+        // .cm-line in the embed is as likely to be a heading, whose larger font would
+        // measure the replacement several pixels too wide.
+        const line = view.containerEl.querySelector('.HyperMD-list-line:has(.cm-formatting-list)')
+            || view.containerEl.querySelector('.cm-content');
+        if (!line) {
+            if (attempts < 10) requestAnimationFrame(() => this.measureMarkerText(embedData, text, attempts + 1));
+            return;
+        }
+
+        const lineStyle = window.getComputedStyle(line);
+        const probe = view.containerEl.createSpan();
+        probe.textContent = text;
+        Object.assign(probe.style, {
+            position: 'absolute',
+            visibility: 'hidden',
+            whiteSpace: 'pre',
+            fontVariantNumeric: 'tabular-nums',
+            fontFamily: lineStyle.fontFamily,
+            fontSize: lineStyle.fontSize,
+            fontWeight: lineStyle.fontWeight,
+            fontStyle: lineStyle.fontStyle,
+            letterSpacing: lineStyle.letterSpacing,
+        });
+
+        const width = probe.getBoundingClientRect().width;
+        probe.remove();
+
+        // A width of 0 means the embed hadn't been laid out yet — try again next frame.
+        if (width > 0) {
+            containerEl.style.setProperty('--sync-marker-text-width', `${width}px`);
+        } else if (attempts < 10) {
+            requestAnimationFrame(() => this.measureMarkerText(embedData, text, attempts + 1));
         }
     }
 
@@ -190,7 +334,7 @@ class EmbedManager {
         return null;
     }
 
-    async processEmbed(parsedEmbed, container, ctx, addGap, selfInfo = null, chain = []) {
+    async processEmbed(parsedEmbed, container, ctx, addGap, selfInfo = null, chain = [], identity = {}) {
         try {
             const { line: cleanedLine, options } = parsedEmbed;
             const match = cleanedLine.match(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/);
@@ -249,6 +393,13 @@ class EmbedManager {
                 }
             }
 
+            const foldKey = this.foldState.keyFor(
+                ctx.sourcePath,
+                embedKey,
+                identity.rawLine ?? cleanedLine,
+                identity.ordinal ?? 0
+            );
+
             const embedContainer = container.createDiv('sync-embed');
             if (addGap) embedContainer.addClass('sync-embed-gap');
             embedContainer.addClass('sync-embed-loading');
@@ -271,7 +422,7 @@ class EmbedManager {
                     if (entry.isIntersecting) {
                         observer.disconnect();
                         requestAnimationFrame(() => {
-                            this.loadEmbed(embedContainer, file, section, displayAlias, ctx, placeholder, options, [...chain, embedKey]);
+                            this.loadEmbed(embedContainer, file, section, displayAlias, ctx, placeholder, options, [...chain, embedKey], foldKey);
                         });
                     }
                 });
@@ -288,7 +439,7 @@ class EmbedManager {
         }
     }
 
-    async loadEmbed(embedContainer, file, section, alias, ctx, placeholder, customOptions = {}, chain = []) {
+    async loadEmbed(embedContainer, file, section, alias, ctx, placeholder, customOptions = {}, chain = [], foldKey = null) {
         try {
             const component = new Component();
             const leaf = new WorkspaceLeaf(this.plugin.app);
@@ -302,7 +453,8 @@ class EmbedManager {
                 component,
                 leaf,
                 customOptions,
-                sourcePath: ctx.sourcePath
+                sourcePath: ctx.sourcePath,
+                foldKey
             };
 
             component.addChild(new (class extends Component {
@@ -338,6 +490,10 @@ class EmbedManager {
             embedData.view = view;
             embedData.editor = view.editor;
 
+            // Before the section viewport is measured: restoring folds changes which
+            // lines CodeMirror renders, and the viewport rule is measured against those.
+            this.foldState.attach(embedData);
+
             // Re-stamp on the view itself, since it gets re-parented out of the leaf
             // and into the page below.
             view.containerEl.dataset.syncEmbedChain = chainJSON;
@@ -345,8 +501,11 @@ class EmbedManager {
             this.embedRegistry.set(embedContainer, embedData);
             this.activeEmbeds.add(embedData);
 
-            if (customOptions.height) embedContainer.style.setProperty('--sync-embed-height', customOptions.height);
-            if (customOptions.maxHeight) embedContainer.style.setProperty('--sync-max-height', customOptions.maxHeight);
+            // Bare numbers are pixels: {height:300} = {height:300px}.
+            const height = toCssLength(customOptions.height);
+            const maxHeight = toCssLength(customOptions.maxHeight);
+            if (height) embedContainer.style.setProperty('--sync-embed-height', height);
+            if (maxHeight) embedContainer.style.setProperty('--sync-max-height', maxHeight);
             if (customOptions.collapse === true) embedContainer.addClass('is-collapsed');
 
             const renderAsCallout = customOptions.callout !== undefined ? customOptions.callout : this.plugin.settings.renderAsCallout;
@@ -391,6 +550,11 @@ class EmbedManager {
             placeholder.replaceWith(view.containerEl);
             embedContainer.removeClass('sync-embed-loading');
             ctx.addChild(component);
+
+            // Only measurable now that the editor is on the page and has a font.
+            if (embedContainer.hasClass('sync-marker-text')) {
+                this.measureMarkerText(embedData, `${customOptions.marker} `);
+            }
 
             // The section viewport CSS was measured while this editor was still detached,
             // so CodeMirror had only rendered the top of the document. Now that the view

@@ -178,6 +178,26 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
+        new Setting(containerEl)
+            .setName('Open notes in reading mode')
+            .setDesc('Open notes that contain sync embeds in reading mode, returning to live preview when you leave. Per-embed {readingMode:true/false} overrides this.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.openSyncNotesInReadingMode)
+                .onChange(async (value) => {
+                    this.plugin.settings.openSyncNotesInReadingMode = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName('Update links on rename')
+            .setDesc('Rewrite embed links inside sync blocks when a note or folder is renamed or moved. Obsidian does not do this on its own, because links inside code blocks are not indexed.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.updateLinksOnRename !== false)
+                .onChange(async (value) => {
+                    this.plugin.settings.updateLinksOnRename = value;
+                    await this.plugin.saveSettings();
+                }));
+
         // === HEADER MANAGEMENT SECTION ===
         containerEl.createEl('h3', { text: 'Header Management' });
 
@@ -273,6 +293,9 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
                 <li><code>![[Note|Alias{callout:true}]]</code> - Force callout style for this embed</li>
                 <li><code>![[Note|Alias{height:400px,title:false}]]</code> - Multiple options</li>
                 <li><code>![[Note{box:false}]]</code> - Drop the bounding box, keep the padding</li>
+                <li><code>![[Note{readingMode:true}]]</code> - Open the host note in reading mode;
+                    it returns to live preview when you leave. If embeds disagree,
+                    <code>true</code> wins over <code>false</code></li>
                 <li><code>![[Note#Header{seamless:true}]]</code> - Dissolve the block entirely, so the
                     embedded text sits in the note as if it were typed there (also hides the title
                     unless you add <code>title:true</code>)</li>
@@ -287,7 +310,12 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
                 <li><code>![[Note#^blockid{marker:1.}]]</code> - Replace the item's bullet with the literal text <code>1.</code></li>
                 <li><code>![[Note#^blockid{marker:-}]]</code> - Replace it with a normal bullet</li>
                 <li><code>![[Note#^blockid{marker:false}]]</code> - Strip the bullet entirely</li>
-                <li><code>![[Note#^blockid{marker:1.,indent:2em}]]</code> - Push the marker and its text further in</li>
+                <li><code>![[Note#^blockid{marker-indent:-1}]]</code> - Re-nest every list line one
+                    level out; <code>marker-indent:1</code> nests them one level in. Lines already at
+                    the top level stay there, so an over-negative value just flattens the list. Does
+                    nothing on an embed with no list markers in it</li>
+                <li><code>![[Note#^blockid{block-ids:false}]]</code> - Hide the trailing
+                    <code>^blockid</code> tags in the embed</li>
             </ul>
             <p><em>Note: marker options restyle every list line in the embed, so they suit
             single-item block embeds rather than sections containing whole lists.</em></p>

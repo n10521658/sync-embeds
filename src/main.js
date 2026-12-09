@@ -1,8 +1,12 @@
-const { Plugin, MarkdownView } = require('obsidian');
+const { Plugin, MarkdownView, Notice } = require('obsidian');
 const { around } = require('monkey-around');
 const EmbedManager = require('./embed-manager');
 const CommandInterceptor = require('./command-interceptor');
+const ReadingModeController = require('./reading-mode');
+const LinkUpdater = require('./link-updater');
+const InlineEmbeds = require('./inline-embeds');
 const SyncEmbedsSettingTab = require('./settings');
+const { promoteTitles } = require('./promote-titles');
 
 const DEFAULT_SETTINGS = {
     embedHeight: 'auto',
@@ -16,6 +20,8 @@ const DEFAULT_SETTINGS = {
     showFocusHighlight: true,
     showHeaderHints: true,           // NEW: Header hints (enforcement is always on)
     hideLinkedMentions: true,
+    openSyncNotesInReadingMode: false,
+    updateLinksOnRename: true,
     debugMode: false
 };
 
@@ -26,6 +32,8 @@ module.exports = class SyncEmbedPlugin extends Plugin {
         this.DEFAULT_SETTINGS = DEFAULT_SETTINGS; // Expose for settings tab
         this.embedManager = null;
         this.commandInterceptor = null;
+        this.readingMode = null;
+        this.linkUpdater = null;
         this.currentFocusedEmbed = null;
         this.uninstallers = [];
     }
@@ -36,7 +44,13 @@ module.exports = class SyncEmbedPlugin extends Plugin {
         // Initialize managers
         this.embedManager = new EmbedManager(this);
         this.commandInterceptor = new CommandInterceptor(this);
-        
+        this.readingMode = new ReadingModeController(this);
+        this.readingMode.register();
+        // Links inside ```sync fences are invisible to Obsidian's own rename
+        // handling, so keep them pointing at the right note ourselves.
+        this.linkUpdater = new LinkUpdater(this);
+        this.linkUpdater.register();
+
         // Setup command interception with monkey-around
         if (this.settings.enableCommandInterception) {
             this.setupCommandInterception();
@@ -51,6 +65,15 @@ module.exports = class SyncEmbedPlugin extends Plugin {
                 const noteName = selection || 'Note Name';
                 const textToInsert = `\`\`\`sync\n![[${noteName}]]\n\`\`\``;
                 editor.replaceSelection(textToInsert);
+            }
+        });
+
+        this.addCommand({
+            id: 'insert-inline-synced-embed',
+            name: 'Insert inline synced embed',
+            editorCallback: (editor) => {
+                const noteName = editor.getSelection() || 'Note Name';
+                editor.replaceSelection(`![[${noteName}{sync-embed:true}]]`);
             }
         });
 
@@ -74,13 +97,50 @@ module.exports = class SyncEmbedPlugin extends Plugin {
             }
         });
 
+        // Turn {seamless:true,title:true} embeds into a real heading + a
+        // {title:false} embed, document-wide.
+        this.addCommand({
+            id: 'promote-embed-titles-to-headings',
+            name: 'Promote seamless embed titles to headings',
+            editorCallback: (editor, view) => {
+                const sourcePath = view?.file?.path ?? '';
+                const { content, count } = promoteTitles(editor.getValue(), this.app, sourcePath);
+
+                if (count === 0) {
+                    new Notice('No {seamless:true,title:true} embeds found');
+                    return;
+                }
+
+                const cursor = editor.getCursor();
+                editor.setValue(content);
+                editor.setCursor(editor.offsetToPos(
+                    Math.min(editor.posToOffset(cursor), content.length)
+                ));
+                new Notice(`Promoted ${count} embed title${count === 1 ? '' : 's'} to headings`);
+            }
+        });
+
         // NEW: Register header commands
         this.registerHeaderCommands();
+
+        // Register command to toggle fold state of every heading touched by the selection
+        this.addCommand({
+            id: 'toggle-fold-selected-headings',
+            name: 'Toggle fold for selected headings',
+            editorCallback: (editor, view) => {
+                this.toggleFoldSelectedHeadings(editor, view);
+            }
+        });
 
         // Register markdown code block processor
         this.registerMarkdownCodeBlockProcessor('sync', (source, el, ctx) => {
             this.embedManager.processSyncBlock(source, el, ctx);
         });
+
+        // Inline sync links: any [[link{sync-embed:true}]] outside a ```sync block
+        // (reading view, live preview, canvas cards and markdown edge labels).
+        this.inlineEmbeds = new InlineEmbeds(this);
+        this.inlineEmbeds.register();
 
         // Global focus tracking
         this.registerDomEvent(document, 'focusin', this.trackFocus.bind(this));
@@ -107,6 +167,10 @@ module.exports = class SyncEmbedPlugin extends Plugin {
         // Clean up managers
         if (this.embedManager) {
             this.embedManager.cleanup();
+        }
+        
+        if (this.readingMode) {
+            this.readingMode.cleanup();
         }
         
         this.currentFocusedEmbed = null;
@@ -148,6 +212,58 @@ module.exports = class SyncEmbedPlugin extends Plugin {
         });
         
         this.log('Registered header commands with default hotkeys (Alt+2-6)');
+    }
+
+    // Toggle fold on every heading line the current selection touches. With no
+    // selection (a plain cursor), this is just the line the cursor is on.
+    //
+    // This edits the fold list directly rather than driving editor.exec('toggleFold')
+    // per line: that command acts on whatever fold (if any) currently contains the
+    // cursor, so folding an ancestor heading first hides its descendants and makes
+    // the command land inside the ancestor's own fold instead of the descendant's —
+    // silently undoing it. Computing each heading's own range and flipping its
+    // membership in the fold list sidesteps that ambiguity entirely.
+    toggleFoldSelectedHeadings(editor, view) {
+        const mode = view?.currentMode;
+        if (!mode?.getFoldInfo || !mode?.applyFoldInfo) return false;
+
+        const from = editor.getCursor('from');
+        const to = editor.getCursor('to');
+
+        const headingLines = [];
+        for (let line = from.line; line <= to.line; line++) {
+            if (/^\s*#{1,6}\s/.test(editor.getLine(line))) headingLines.push(line);
+        }
+        if (!headingLines.length) return false;
+
+        const info = mode.getFoldInfo() || { folds: [], lines: editor.lineCount() };
+        const folds = info.folds.slice();
+
+        for (const line of headingLines) {
+            const idx = folds.findIndex((f) => f.from === line);
+            if (idx >= 0) {
+                folds.splice(idx, 1);
+            } else {
+                folds.push(this.headingFoldRange(editor, line));
+            }
+        }
+
+        mode.applyFoldInfo({ folds, lines: editor.lineCount() });
+        editor.setSelection(from, to);
+        return true;
+    }
+
+    // A level-N heading's fold covers its own line through the line before the
+    // next heading of level <= N (or the end of the document).
+    headingFoldRange(editor, line) {
+        const level = editor.getLine(line).match(/^\s*(#{1,6})\s/)[1].length;
+        const lastLine = editor.lastLine();
+
+        for (let l = line + 1; l <= lastLine; l++) {
+            const match = editor.getLine(l).match(/^\s*(#{1,6})\s/);
+            if (match && match[1].length <= level) return { from: line, to: l - 1 };
+        }
+        return { from: line, to: lastLine };
     }
 
     setupCommandInterception() {

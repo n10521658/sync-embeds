@@ -33,6 +33,7 @@ https://github.com/user-attachments/assets/68d20937-b4a0-4790-9aa8-34f670e42893
 - 🚀 **Dynamic Patterns (For Daily Notes)** — Create embeds that automatically update based on dates or note titles (e.g., `{{date}}`). 
 - 🎨 **Smart Header Management** — Section embeds intelligently enforce header hierarchy to prevent your markdown structure from breaking.
 - 🎭 **Custom Display Names** — Show friendly aliases instead of raw file paths for cleaner, more readable page elements.
+- 🔗 **Rename-Safe Links** — Rename or move a note and your sync embeds follow it, just like ordinary links.
 
 ---
 
@@ -75,6 +76,32 @@ Using Sync Embeds is simple. Wrap your standard embed syntax inside a `sync` cod
 ```
 ````
 
+### Inline Sync Links (no code block)
+
+Any wikilink anywhere in a note becomes a sync embed when its options include `sync-embed:true` —
+no ```` ```sync ```` block needed. It works in reading view, live preview (put the cursor on the
+link to edit its source), canvas cards and markdown-rendered canvas edge labels. All the options
+below apply.
+
+```markdown
+![[My Note To Edit{sync-embed:true}]]
+Some text [[Project Alpha#Active Tasks|Tasks{sync-embed:true,title:false}]] more text
+```
+
+### Canvas Edge Labels — `{width:n,height:m}`
+
+Inside a canvas edge label (rendered as markdown, e.g. by Advanced Canvas' markdown edge labels),
+`width` and `height` size the embed's box; bare numbers are pixels and the box scrolls when the
+content is larger (default width 400px, height fits the content):
+
+```markdown
+![[Usages#Shared values|Shared values{sync-embed:true,width:640,height:360}]]
+```
+
+Clicks, scrolling and typing inside the embed stay in the embed (they don't select the edge or
+start label editing); Ctrl/Cmd+wheel still zooms the canvas. Edit the label text itself via the
+edge's right-click menu ▸ Edit label.
+
 ### Embed a Specific Section
 
 Isolate and edit a specific header:
@@ -116,7 +143,9 @@ Override global settings for individual embeds. Options go in curly braces just 
 ````
 
 **Available options:**
-- `height` — Set fixed height (e.g., `400px`, `60vh`)
+- `sync-embed` — `true` turns a wikilink outside a sync block into a sync embed (see above)
+- `height` — Set fixed height (e.g., `400px`, `60vh`; a bare number is pixels)
+- `width` — Canvas edge labels only: width of the embed's box (a bare number is pixels)
 - `maxHeight` — Set maximum height before scrolling
 - `title` — Show/hide title (`true` or `false`)
 - `callout` — Force callout style with a sticky, foldable header
@@ -124,7 +153,9 @@ Override global settings for individual embeds. Options go in curly braces just 
 - `box` — `false` drops the bounding box but keeps the padding
 - `seamless` — `true` dissolves the block entirely: no box, no padding, no vertical offset, so the embedded text sits in the note as if it were typed there. Also hides the title unless you pass `title:true`.
 - `marker` — Restyle an embedded list item's bullet (see below)
-- `indent` — Extra leading indent for the marker and its text (e.g., `2em`)
+- `marker-indent` — Re-nest the embed's list lines by a whole number of list levels (`1`, `-1`)
+- `block-ids` — `false` hides the trailing `^blockid` tags in the embed
+- `readingMode` — `true` opens the host note in reading mode, returning to live preview when you leave it. If embeds in the same note disagree, `true` wins over `false`. Notes without this option follow the "Open notes in reading mode" setting.
 
 `box` and `seamless` restyle the sync block as a whole, so they only take effect when every embed in the block sets them.
 
@@ -155,6 +186,55 @@ When you embed a single list item by block reference, `marker` controls what sta
 - `marker:false` (or `none`) — strips the bullet entirely
 
 > *Marker options restyle every list line in the embed, so they suit single-item block embeds rather than sections containing whole lists.*
+
+### Marker Indent
+
+`marker-indent` shifts every list line in the embed by a whole number of list levels, so an item
+lifted out of a deeply nested list can sit flush with the host note's list:
+
+````markdown
+```sync
+![[Tasks#^nested-item{seamless:true,marker-indent:-1}]]
+![[Tasks#^top-item{seamless:true,marker-indent:1}]]
+```
+````
+
+- `marker-indent:-1` moves the markers one level out, `marker-indent:1` one level in
+- The top level is the floor — lines already there stay put, so an over-negative value simply
+  flattens the list rather than pulling text off the edge
+- An embed with no list markers in it is left alone
+
+### Hiding Block IDs
+
+A block embed carries the `^blockid` that tags it in the source. Hide it with:
+
+````markdown
+```sync
+![[Tasks#^step-one{block-ids:false}]]
+```
+````
+
+The id is only hidden, never removed — the source note keeps it, so the block reference still
+resolves.
+
+---
+
+## Renaming & Moving Notes
+
+Obsidian's built-in link updating skips anything inside a code block, so a `sync` block would
+normally be left pointing at a note that no longer exists — and it can't resolve an inline
+`[[Note{sync-embed:true}]]` link at all. Sync Embeds handles this itself: rename
+or move a note (or a whole folder) and every embed link inside every `sync` block, plus every inline
+sync link in notes and in canvases (edge labels and text cards), is rewritten to
+match, preserving the section, block reference, alias, and options exactly as you wrote them.
+
+- Shorthand links (`![[Note]]`) stay shorthand, unless the new name collides with another note — then
+  the full path is used so the embed still resolves to the right file.
+- Full-path links (`![[Folder/Note]]`) are rewritten to the new path.
+- Dynamic patterns (`![[Daily/{{date:YYYY-MM-DD}}]]`) are left alone; they resolve at render time.
+- A link that still resolves to some other note of the same name is left alone rather than redirected.
+
+Turn this off with **Settings → Sync Embeds → Behavior → Update links on rename**.
 
 ---
 

@@ -10,5 +10,6 @@
   "showFocusHighlight": true,
   "showHeaderHints": true,
   "hideLinkedMentions": true,
+  "openSyncNotesInReadingMode": false,
   "debugMode": false
 }

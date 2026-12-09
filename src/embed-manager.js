@@ -83,11 +83,18 @@ class EmbedManager {
     }
 
     /** Whether this embed starts as a lightweight preview (see PreviewEmbeds). */
-    usesPreview(identity) {
+    usesPreview(identity, options = {}) {
         const mode = this.plugin.settings.lazyEditors || 'inline';
-        if (mode === 'all') return true;
-        if (mode === 'inline') return Boolean(identity.inline);
-        return false;
+        if (mode === 'off') return false;
+        if (mode === 'inline' && !identity.inline) return false;
+        // These options restyle the embedded editor's own DOM (list markers, the
+        // callout/title header), which a static preview can't reproduce faithfully,
+        // so such embeds keep loading a real editor.
+        if (options.callout === true || options.title === true) return false;
+        if (options.marker !== undefined && options.marker !== true) return false;
+        if (/^[+-]?\d+$/.test(String(options['marker-indent'] ?? '').trim())
+            && parseInt(options['marker-indent'], 10) !== 0) return false;
+        return true;
     }
 
     cleanup() {
@@ -849,7 +856,7 @@ class EmbedManager {
     }
 
     async mountEmbed(identity, embedContainer, file, section, displayAlias, ctx, placeholder, options, fullChain, foldKey, embedMeta, lifecycle) {
-        if (this.usesPreview(identity)) {
+        if (this.usesPreview(identity, options)) {
             await this.previews.mount({
                 embedContainer,
                 file,
@@ -916,9 +923,21 @@ class EmbedManager {
             if (owner) owner.addChild(component);
             const abandoned = () => !embedContainer.isConnected || (owner && !owner._loaded);
             const abandon = () => {
-                if (owner && owner._loaded) owner.removeChild(component);
+                const ownerAlive = owner && owner._loaded;
+                if (ownerAlive) owner.removeChild(component);
                 else component.unload();
                 leaf.detach();
+                // Reading view detaches sections and re-attaches the same DOM later;
+                // load again once this embed is visible instead of staying on
+                // "Loading…" for good. Promotions (meta.caret) are not retried.
+                if (ownerAlive && !meta.caret) {
+                    this.whenVisible(embedContainer, owner).then(() => {
+                        if (owner._loaded && placeholder.isConnected) {
+                            this.loadEmbed(embedContainer, file, section, alias, ctx, placeholder,
+                                customOptions, chain, foldKey, meta);
+                        }
+                    });
+                }
                 return null;
             };
 

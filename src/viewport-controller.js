@@ -535,7 +535,9 @@ ${bottomRule}
 
         const doc = cm.state.doc;
         let anchor = null;
-        if (typeof caret.x === 'number') {
+        if (typeof caret.offset === 'number' && caret.offset <= doc.length) {
+            anchor = caret.offset;
+        } else if (typeof caret.x === 'number') {
             try {
                 anchor = cm.posAtCoords({ x: caret.x, y: caret.y }, false);
             } catch {

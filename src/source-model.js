@@ -45,6 +45,8 @@ class SourceModel {
             if (doc) return;
             const view = leaf.view;
             if (!(view instanceof MarkdownView) || view.file !== file) return;
+            // Only a view in editing mode keeps its CodeMirror doc current.
+            if (view.getMode?.() !== 'source') return;
             const cm = view.editor?.cm;
             if (cm?.state?.doc) doc = cm.state.doc;
         });
@@ -100,19 +102,29 @@ class SourceModel {
      */
     slice(key, text, target) {
         const lines = this.linesOf(key, text);
+        // Offset in `text` of the first character of `markdown`.
+        const offsetOfLine = (line) => {
+            let offset = 0;
+            for (let i = 0; i < line && i < lines.length; i++) offset += lines[i].length + 1;
+            return offset;
+        };
         if (!target) {
             let start = 0;
             if (lines[0] === '---') {
                 const end = lines.indexOf('---', 1);
                 if (end !== -1) start = end + 1;
             }
-            return { found: true, markdown: lines.slice(start).join('\n').trim() };
+            const raw = lines.slice(start).join('\n');
+            const lead = raw.length - raw.trimStart().length;
+            return { found: true, markdown: raw.trim(), base: offsetOfLine(start) + lead };
         }
         const b = this.bounds(key, text, target);
-        if (!b.found) return { found: false, markdown: '' };
+        if (!b.found) return { found: false, markdown: '', base: 0 };
+        const start = Math.max(0, b.startLine + 1);
         return {
             found: true,
-            markdown: lines.slice(Math.max(0, b.startLine + 1), Math.max(0, b.endLine)).join('\n').replace(/\s+$/, '')
+            markdown: lines.slice(start, Math.max(0, b.endLine)).join('\n').replace(/\s+$/, ''),
+            base: offsetOfLine(start)
         };
     }
 

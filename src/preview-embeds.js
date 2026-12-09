@@ -5,8 +5,6 @@ const { toCssLength } = require('./sync-links');
 const DEMOTE_DELAY_MS = 1500;
 // Debounce for refreshing previews after their source note changes.
 const REFRESH_DELAY_MS = 150;
-// Previews whose element has been out of the document this long stop being tracked.
-const DETACHED_GRACE_MS = 60000;
 
 /**
  * Preview-first sync embeds.
@@ -27,7 +25,7 @@ class PreviewEmbeds {
     constructor(manager) {
         this.manager = manager;
         this.plugin = manager.plugin;
-        // file path → Set<state>
+        // file path → Set<WeakRef<state>>
         this.byPath = new Map();
         this.refreshTimers = new Map();
     }
@@ -53,18 +51,42 @@ class PreviewEmbeds {
         this.byPath.clear();
     }
 
+    // The registry holds previews weakly. Obsidian doesn't always unload the
+    // post-processor children of a closed reading view, so a strong reference here
+    // would keep every preview of every closed note alive. Weakly held, a preview that
+    // went away with its view is garbage collected, while one that is only detached
+    // for now (reading view virtualises its sections) stays tracked.
     track(state) {
         const path = state.file.path;
         let set = this.byPath.get(path);
         if (!set) this.byPath.set(path, set = new Set());
-        set.add(state);
+        state.ref = state.ref || new WeakRef(state);
+        set.add(state.ref);
     }
 
     untrack(state) {
         const set = this.byPath.get(state.file.path);
-        if (!set) return;
-        set.delete(state);
+        if (!set || !state.ref) return;
+        set.delete(state.ref);
         if (set.size === 0) this.byPath.delete(state.file.path);
+    }
+
+    /** Live tracked previews of `path`, dropping collected ones. */
+    statesFor(path) {
+        const set = this.byPath.get(path);
+        if (!set) return [];
+        const states = [];
+        for (const ref of [...set]) {
+            const state = ref.deref();
+            if (state && state.mode !== 'dead') states.push(state);
+            else set.delete(ref);
+        }
+        if (set.size === 0) this.byPath.delete(path);
+        return states;
+    }
+
+    allStates() {
+        return [...this.byPath.keys()].flatMap(path => this.statesFor(path));
     }
 
     scheduleRefresh(path) {
@@ -78,17 +100,9 @@ class PreviewEmbeds {
     }
 
     refresh(path) {
-        const set = this.byPath.get(path);
-        if (!set) return;
-        const now = Date.now();
-        for (const state of [...set]) {
-            if (!state.embedContainer.isConnected) {
-                state.detachedSince = state.detachedSince || now;
-                if (now - state.detachedSince > DETACHED_GRACE_MS) this.untrack(state);
-                continue;
-            }
-            state.detachedSince = 0;
-            if (state.mode === 'preview') {
+        for (const state of this.statesFor(path)) {
+            // Detached previews are skipped; they catch up when clicked.
+            if (state.mode === 'preview' && state.embedContainer.isConnected) {
                 this.renderPreview(state).catch(error => console.error('Sync Embeds: preview refresh failed', error));
             }
         }
@@ -116,8 +130,7 @@ class PreviewEmbeds {
             lastMarkdown: null,
             editorComponent: null,
             editorData: null,
-            demoteTimer: null,
-            detachedSince: 0
+            demoteTimer: null
         };
 
         lifecycle.register(() => {
@@ -141,8 +154,9 @@ class PreviewEmbeds {
             placeholder.remove();
             embedContainer.removeClass('sync-embed-loading');
             const label = section && section.startsWith('^') ? 'Block' : 'Section';
-            this.manager.renderError(embedContainer, `${label} not found: ${section}`, false);
-            // Keep watching: the section may appear once the note is edited.
+            // Keep watching: if the section appears later, renderInto swaps this for the preview.
+            state.notFoundEl = embedContainer.createDiv('sync-embed-error');
+            state.notFoundEl.setText(`${label} not found: ${section}`);
         } else {
             placeholder.replaceWith(previewEl);
             embedContainer.removeClass('sync-embed-loading');
@@ -192,7 +206,11 @@ class PreviewEmbeds {
             const nested = target.closest?.('.sync-container');
             if (nested && previewEl.contains(nested)) return;
             event.preventDefault();
-            this.promote(state, { x: event.clientX, y: event.clientY });
+            this.promote(state, {
+                x: event.clientX,
+                y: event.clientY,
+                prefix: this.renderedPrefixAt(previewEl, event.clientX, event.clientY)
+            });
         });
 
         previewEl.addEventListener('focus', () => {
@@ -207,6 +225,9 @@ class PreviewEmbeds {
      * target section/block does not exist.
      */
     async renderPreview(state, initial = false) {
+        // Never bump the token while an editor is loading or up: promote() uses it
+        // to notice that it was cancelled.
+        if (!initial && state.mode !== 'preview') return null;
         const token = ++state.token;
         const text = await this.plugin.sourceModel.getText(state.file);
         if (token !== state.token || state.mode === 'dead') return null;
@@ -216,11 +237,11 @@ class PreviewEmbeds {
         if (!slice.found) return false;
         if (slice.markdown === state.lastMarkdown && state.previewEl.hasChildNodes()) return true;
 
-        await this.renderInto(state, slice.markdown);
+        await this.renderInto(state, slice.markdown, token);
         return true;
     }
 
-    async renderInto(state, markdown) {
+    async renderInto(state, markdown, token = state.token) {
         const fresh = createDiv();
         const component = new Component();
         component.load();
@@ -231,9 +252,16 @@ class PreviewEmbeds {
         } catch (error) {
             console.error('Sync Embeds: preview render failed', error);
         }
-        if (state.mode === 'dead') {
-            component.unload();
+        if (state.mode === 'dead' || token !== state.token) {
+            // Torn down, or a newer render overtook this one while it was in flight.
+            if (state.mode !== 'dead') state.lifecycle.removeChild(component);
+            else component.unload();
             return;
+        }
+
+        if (state.notFoundEl) {
+            state.notFoundEl.replaceWith(state.previewEl);
+            state.notFoundEl = null;
         }
 
         const previous = state.renderComponent;
@@ -262,7 +290,8 @@ class PreviewEmbeds {
             maxHeight = toCssLength(options.maxHeight) || 'none';
             embedContainer.style.setProperty('--sync-max-height', maxHeight);
         }
-        embedContainer.toggleClass('sync-auto-size', height === 'auto' && maxHeight === 'none');
+        // Edge labels size (and scroll) their own box, so leave their overflow alone.
+        embedContainer.toggleClass('sync-auto-size', !meta?.isEdgeLabel && height === 'auto' && maxHeight === 'none');
     }
 
     setupHeader(state) {
@@ -316,6 +345,39 @@ class PreviewEmbeds {
         });
     }
 
+    /** The rendered text of the preview before the point (x, y), or null. */
+    renderedPrefixAt(previewEl, x, y) {
+        try {
+            const hit = document.caretRangeFromPoint?.(x, y);
+            if (!hit || !previewEl.contains(hit.startContainer)) return null;
+            const before = document.createRange();
+            before.selectNodeContents(previewEl);
+            before.setEnd(hit.startContainer, hit.startOffset);
+            return before.toString();
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Where in the markdown `source` the rendered text `prefix` ends: match the
+     * prefix's visible characters in order, skipping markup (`**`, `[[`, backticks…)
+     * that rendering removed. Whitespace is ignored because rendering reflows it.
+     */
+    sourceOffsetOfPrefix(source, prefix) {
+        let i = 0;
+        for (const ch of prefix) {
+            if (/\s/.test(ch)) continue;
+            const j = source.indexOf(ch, i);
+            if (j === -1) break;
+            i = j + 1;
+        }
+        if (/\s$/.test(prefix)) {
+            while (i < source.length && source[i] === ' ') i++;
+        }
+        return i;
+    }
+
     /** Swap the preview for a real editor, placing the caret near `coords`. */
     async promote(state, coords) {
         if (state.mode !== 'preview') return;
@@ -324,11 +386,9 @@ class PreviewEmbeds {
         state.previewEl.addClass('is-promoting');
 
         // Other promoted embeds lose their editor as soon as this one is wanted.
-        for (const set of this.byPath.values()) {
-            for (const other of set) {
-                if (other !== state && other.mode === 'editor' && !other.embedContainer.contains(document.activeElement)) {
-                    this.demote(other);
-                }
+        for (const other of this.allStates()) {
+            if (other !== state && other.mode === 'editor' && !other.embedContainer.contains(document.activeElement)) {
+                this.demote(other);
             }
         }
 
@@ -345,6 +405,16 @@ class PreviewEmbeds {
         // The header (if any) is drawn by the editor's own header logic once promoted.
         state.previewHeader?.remove();
 
+        // Translate the click into a document offset through the preview's own text,
+        // which is exact even though the editor lays the text out differently.
+        if (coords && typeof coords.prefix === 'string') {
+            try {
+                const text = await this.plugin.sourceModel.getText(state.file);
+                const slice = this.plugin.sourceModel.slice(state.file.path, text, state.section);
+                if (slice.found) coords.offset = slice.base + this.sourceOffsetOfPrefix(slice.markdown, coords.prefix);
+            } catch { /* fall back to coordinates */ }
+        }
+
         let embedData = null;
         try {
             embedData = await this.manager.loadEmbed(
@@ -357,7 +427,7 @@ class PreviewEmbeds {
                 state.options,
                 state.chain,
                 state.foldKey,
-                { ...state.meta, caret: coords || { focusOnly: true } }
+                { ...state.meta, lifecycle: editorComponent, caret: coords || { focusOnly: true } }
             );
         } catch (error) {
             console.error('Sync Embeds: promoting preview failed', error);

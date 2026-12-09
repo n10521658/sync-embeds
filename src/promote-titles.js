@@ -63,10 +63,10 @@ function disableTitleOption(line) {
  * have shown (see EmbedManager: alias wins, then `Note > Section`, then basename).
  */
 function headingTextFor(line, app, sourcePath) {
-    const inner = line.replace(/\{[^}]+\}\]\]$/, ']]').match(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/);
+    const inner = line.replace(/\{[^}]+\}\]\]$/, ']]').match(/!\[\[([^\]|]+?)(?:\\?\|([^\]]*))?\]\]/);
     if (!inner) return null;
 
-    const alias = inner[2]?.trim();
+    const alias = inner[2]?.replace(/\\\|/g, '|').trim();
     if (alias) return alias;
 
     const linkPath = inner[1].split('|')[0].trim();

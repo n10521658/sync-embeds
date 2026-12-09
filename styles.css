@@ -485,8 +485,8 @@
 
 .sync-embed-error {
   padding: 12px 16px;
-  background: var(--background-modifier-error);
-  border: 1px solid var(--background-modifier-border);
+  background: rgba(var(--color-red-rgb, 251, 70, 76), 0.14);
+  border: 1px solid var(--background-modifier-error);
   border-radius: 4px;
   color: var(--text-error);
   margin: 4px 0;
@@ -688,6 +688,30 @@ body.sync-embeds-hide-linked-mentions .sync-embed .embedded-backlinks {
 .cm-line .sync-inline-host {
   display: block;
   cursor: auto;
+}
+
+/* === TABLE CELLS (td / th in Live Preview & Reading View) === */
+.sync-table-host {
+  display: block;
+  white-space: normal;
+  text-align: start;
+  cursor: auto;
+}
+
+.sync-table-host > .sync-container {
+  margin: 0;
+}
+
+.sync-table-host .sync-embed-loading {
+  min-height: 1.5em;
+}
+
+.sync-table-host .sync-embed-placeholder {
+  padding: 4px 8px;
+}
+
+.sync-table-host .sync-embed .cm-content {
+  font-weight: var(--font-normal, normal);
 }
 
 /* === CANVAS EDGE LABELS ({width:n,height:m}) === */

@@ -8,6 +8,7 @@ const {
     isSyncLinkInner,
     optionsOfInner,
     stripOptionsFromInner,
+    normalizeLinkInner,
     isEmbeddableMarkdownTarget,
     occurrencesBefore
 } = require('./sync-links');
@@ -64,21 +65,23 @@ class InlineEmbeds {
             target = el.getAttribute('data-href') || el.getAttribute('href') || '';
             alias = el.textContent || '';
         }
-        if (isSyncLinkInner(target)) return target;
-        if (alias && alias !== target && isSyncLinkInner(alias)) return `${target}|${alias}`;
+        if (isSyncLinkInner(target)) return normalizeLinkInner(target);
+        if (alias && alias !== target && isSyncLinkInner(alias)) {
+            return normalizeLinkInner(`${target.replace(/\\$/, '')}|${alias}`);
+        }
         return null;
     }
 
     buildDefaultEmbedInner(el) {
-        const target = el.getAttribute('src') || '';
+        const target = (el.getAttribute('src') || '').replace(/\\$/, '');
         const alias = el.getAttribute('alt') || '';
         if (!target) return null;
-        if (!alias) return target;
+        if (!alias) return normalizeLinkInner(target);
         const hasOptionsOnAlias = /\{[^{}\[\]\n]*\}$/.test(alias.trim());
         if (hasOptionsOnAlias || (alias !== target && alias !== target.replace('#', ' > '))) {
-            return `${target}|${alias}`;
+            return normalizeLinkInner(`${target}|${alias}`);
         }
-        return target;
+        return normalizeLinkInner(target);
     }
 
     postProcess(el, ctx) {
@@ -142,25 +145,28 @@ class InlineEmbeds {
                 sectionInfo = ctx.getSectionInfo ? ctx.getSectionInfo(el) : null;
             }
 
+            const effectiveSectionInfo = sectionInfo || (ctx.getSectionInfo ? ctx.getSectionInfo(candidate) : null);
+
             const host = createDiv('sync-inline-host');
             candidate.replaceWith(host);
 
             // Which repeat of this exact link in the note this one is, for fold state.
-            const repeat = seenHere.get(inner) || 0;
-            seenHere.set(inner, repeat + 1);
+            const normalizedInner = normalizeLinkInner(inner);
+            const repeat = seenHere.get(normalizedInner) || 0;
+            seenHere.set(normalizedInner, repeat + 1);
             let ordinal = repeat;
-            if (sectionInfo) {
-                const lines = sectionInfo.text.split('\n');
-                const before = lines.slice(0, sectionInfo.lineStart).join('\n');
+            if (effectiveSectionInfo) {
+                const lines = effectiveSectionInfo.text.split('\n');
+                const before = lines.slice(0, effectiveSectionInfo.lineStart).join('\n');
                 ordinal += findSyncLinks(before, {
                     defaultSyncEmbed,
                     app: this.plugin.app,
                     sourcePath: ctx.sourcePath
-                }).filter(link => link.inner === inner).length;
+                }).filter(link => normalizeLinkInner(link.inner) === normalizedInner).length;
             }
 
             this.plugin.embedManager.renderInlineEmbed(inner, host, ctx, {
-                selfInfo: sectionInfo,
+                selfInfo: effectiveSectionInfo,
                 ordinal
             }).catch(error => console.error('Sync Embeds: inline embed failed', error));
         }
@@ -179,7 +185,9 @@ class InlineEmbeds {
             if (!text.includes('[[')) return Decoration.none;
 
             const defaultSyncEmbed = manager.plugin.settings.defaultSyncEmbed === true;
-            const sourcePath = state.field(editorInfoField, false)?.file?.path ?? '';
+            const sourcePath = state.field(editorInfoField, false)?.file?.path
+                || manager.plugin.app?.workspace?.getActiveFile?.()?.path
+                || '';
             const links = findSyncLinks(text, {
                 defaultSyncEmbed,
                 app: manager.plugin.app,
@@ -275,14 +283,17 @@ class SyncLinkWidget extends WidgetType {
         requestAnimationFrame(() => {
             let selfInfo = null;
             let ordinal = 0;
-            try {
-                const pos = view.posAtDOM(host);
-                const text = view.state.doc.toString();
-                const line = view.state.doc.lineAt(pos);
-                selfInfo = { text, lineStart: line.number - 1, lineEnd: line.number - 1 };
-                ordinal = occurrencesBefore(text, this.raw, pos);
-            } catch {
-                // Not placed (yet) — same-note embeds will be refused, nothing else changes.
+            const inTableWidget = Boolean(host.closest('.cm-table-widget') || view.dom?.closest?.('.cm-table-widget'));
+            if (!inTableWidget) {
+                try {
+                    const pos = view.posAtDOM(host);
+                    const text = view.state.doc.toString();
+                    const line = view.state.doc.lineAt(pos);
+                    selfInfo = { text, lineStart: line.number - 1, lineEnd: line.number - 1 };
+                    ordinal = occurrencesBefore(text, this.raw, pos);
+                } catch {
+                    // Not placed (yet) — same-note embeds will be refused, nothing else changes.
+                }
             }
             this.plugin.embedManager.renderInlineEmbed(this.inner, host, ctx, { selfInfo, ordinal })
                 .catch(error => console.error('Sync Embeds: inline embed failed', error));

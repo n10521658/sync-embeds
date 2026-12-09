@@ -1,8 +1,9 @@
-const { Component, WorkspaceLeaf, MarkdownView, setIcon } = require('obsidian');
+const { Component, WorkspaceLeaf, MarkdownView, setIcon, editorInfoField } = require('obsidian');
+const { EditorView } = require('@codemirror/view');
 const ViewportController = require('./viewport-controller');
 const DynamicPaths = require('./dynamic-paths');
 const FoldState = require('./fold-state');
-const { toEmbedLine, toCssLength } = require('./sync-links');
+const { findSyncLinks, normalizeLinkInner, toEmbedLine, toCssLength } = require('./sync-links');
 
 // How deep sync embeds may nest inside one another before we stop.
 const MAX_EMBED_DEPTH = 4;
@@ -157,10 +158,17 @@ class EmbedManager {
             await new Promise(resolve => requestAnimationFrame(resolve));
         }
 
-        const rawLine = toEmbedLine(inner);
+        const normalizedInner = normalizeLinkInner(inner);
+        host.dataset.syncInner = normalizedInner;
+
+        const rawLine = toEmbedLine(normalizedInner);
         const parsed = this.parseEmbedOptions(rawLine);
         const rawOptions = parsed.options;
         const options = this.resolveEmbedOptions(rawOptions);
+
+        let effectiveCtx = ctx;
+        let effectiveSelfInfo = selfInfo;
+        let effectiveOrdinal = ordinal;
 
         const edgeLabel = host.closest('.canvas-path-label');
         if (edgeLabel) {
@@ -168,6 +176,31 @@ class EmbedManager {
             edgeLabel.addClass('sync-edge-label');
             this.applyEdgeLabelSizing(host, edgeLabel, options);
             this.isolateFromCanvas(host);
+        }
+
+        const tableWidget = host.closest('.cm-table-widget');
+        const tableCell = host.closest('td, th');
+        if (tableCell) {
+            host.addClass('sync-table-host');
+            if (!edgeLabel && rawOptions.width !== undefined) {
+                const width = toCssLength(options.width);
+                if (width) host.style.width = width;
+            }
+        }
+        if (tableWidget) {
+            const tableCtx = await this.resolveTableWidgetContext(tableWidget, host, normalizedInner, effectiveCtx);
+            if (!host.isConnected) return;
+            if (tableCtx?.selfInfo) effectiveSelfInfo = tableCtx.selfInfo;
+            if (typeof tableCtx?.ordinal === 'number') effectiveOrdinal = tableCtx.ordinal;
+            if (!effectiveCtx?.sourcePath && tableCtx?.sourcePath) {
+                const origCtx = effectiveCtx;
+                effectiveCtx = {
+                    sourcePath: tableCtx.sourcePath,
+                    addChild: (c) => origCtx?.addChild?.(c),
+                    getSectionInfo: (el) => origCtx?.getSectionInfo?.(el) ?? null
+                };
+            }
+            this.isolateFromTable(host);
         }
 
         const syncContainer = this.createSyncContainer(host);
@@ -182,19 +215,178 @@ class EmbedManager {
         await this.processEmbed(
             { line: parsed.line, options, rawOptions },
             syncContainer,
-            ctx,
+            effectiveCtx,
             false,
-            selfInfo,
+            effectiveSelfInfo,
             this.readEmbedChain(host),
             {
                 rawLine,
-                ordinal,
+                ordinal: effectiveOrdinal,
                 isEdgeLabel: Boolean(edgeLabel),
+                isTableCell: Boolean(tableCell),
                 host,
                 edgeLabel,
                 syncContainer
             }
         );
+    }
+
+    isTableDelimiterLine(text) {
+        const stripped = String(text || '').replace(/^(?:\s*>\s*)+/, '').trim();
+        if (!stripped.includes('-')) return false;
+        return /^\|?(?:\s*:?-+:?\s*\|)+\s*(?::?-+:?\s*)?$/.test(stripped)
+            || /^\|\s*:?-+:?\s*\|?$/.test(stripped);
+    }
+
+    tableLineRangeAt(doc, pos) {
+        const clampedPos = Math.max(0, Math.min(pos, doc.length));
+        let line = doc.lineAt(clampedPos).number - 1;
+        const lastLine = doc.lines - 1;
+        const lineText = (idx) => (idx >= 0 && idx <= lastLine ? doc.line(idx + 1).text : '');
+
+        const isCandidateTableRow = (idx) => {
+            if (idx < 0 || idx > lastLine) return false;
+            const text = lineText(idx).replace(/^(?:\s*>\s*)+/, '').trim();
+            if (!text || !text.includes('|')) return false;
+            if (/^#{1,6}\s/.test(text)) return false;
+            if (/^(`{3,}|~{3,})/.test(text)) return false;
+            return true;
+        };
+
+        if (!isCandidateTableRow(line)) {
+            if (isCandidateTableRow(line + 1)) {
+                line = line + 1;
+            } else if (isCandidateTableRow(line - 1)) {
+                line = line - 1;
+            } else {
+                return null;
+            }
+        }
+
+        let lineStart = line;
+        // Stop walking up at the header row right above the delimiter line so a
+        // preceding pipe-containing line (e.g. a wikilink alias with no blank gap)
+        // is never absorbed into the table range.
+        if (!this.isTableDelimiterLine(lineText(lineStart + 1))) {
+            let probe = lineStart;
+            let foundHeader = false;
+            while (probe > 0 && isCandidateTableRow(probe - 1)) {
+                probe--;
+                if (this.isTableDelimiterLine(lineText(probe + 1))) {
+                    lineStart = probe;
+                    foundHeader = true;
+                    break;
+                }
+            }
+            if (!foundHeader) {
+                lineStart = probe;
+            }
+        }
+
+        let lineEnd = line;
+        while (lineEnd < lastLine && isCandidateTableRow(lineEnd + 1)) {
+            lineEnd++;
+        }
+
+        return { lineStart, lineEnd };
+    }
+
+    async resolveTableWidgetContext(tableWidget, host, normalizedInner, ctx) {
+        const outerEditorEl = tableWidget.closest('.cm-editor');
+        const outerView = outerEditorEl ? EditorView.findFromDOM(outerEditorEl) : null;
+        if (!outerView) return null;
+
+        let tableRange = null;
+        for (let attempt = 0; attempt < 10; attempt++) {
+            if (!tableWidget.isConnected) return null;
+            try {
+                const pos = outerView.posAtDOM(tableWidget, 0);
+                tableRange = this.tableLineRangeAt(outerView.state.doc, pos);
+                if (tableRange) break;
+            } catch {
+                // Table widget not laid out by CodeMirror yet.
+            }
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+        if (!tableRange) return null;
+
+        const outerText = outerView.state.doc.toString();
+        const sourcePath = ctx?.sourcePath
+            || outerView.state.field(editorInfoField, false)?.file?.path
+            || '';
+        const selfInfo = {
+            text: outerText,
+            lineStart: tableRange.lineStart,
+            lineEnd: tableRange.lineEnd
+        };
+
+        let ordinal = 0;
+        const defaultSyncEmbed = this.plugin.settings.defaultSyncEmbed === true;
+        const tr = host.closest('tr');
+        const tableEl = tableWidget.querySelector('table');
+        const rows = tableEl
+            ? Array.from(tableEl.querySelectorAll('tr')).filter(row => row.closest('table') === tableEl)
+            : [];
+        const rowIdx = tr ? rows.indexOf(tr) : -1;
+
+        if (rowIdx >= 0) {
+            const sourceRowLine = rowIdx === 0
+                ? tableRange.lineStart
+                : Math.min(tableRange.lineStart + 1 + rowIdx, tableRange.lineEnd);
+            const lines = outerText.split('\n');
+            const beforeRow = lines.slice(0, sourceRowLine).join('\n');
+            ordinal = findSyncLinks(beforeRow, {
+                defaultSyncEmbed,
+                app: this.plugin.app,
+                sourcePath
+            }).filter(link => normalizeLinkInner(link.inner) === normalizedInner).length;
+
+            for (const el of tr.querySelectorAll('.sync-inline-host')) {
+                if (el === host) break;
+                if (el.closest('tr') !== tr) continue;
+                const nestedEmbed = el.closest('.sync-embed');
+                if (nestedEmbed && tr.contains(nestedEmbed)) continue;
+                if (el.dataset?.syncInner === normalizedInner) ordinal++;
+            }
+        } else {
+            const lines = outerText.split('\n');
+            const beforeTable = lines.slice(0, tableRange.lineStart).join('\n');
+            ordinal = findSyncLinks(beforeTable, {
+                defaultSyncEmbed,
+                app: this.plugin.app,
+                sourcePath
+            }).filter(link => normalizeLinkInner(link.inner) === normalizedInner).length;
+        }
+
+        return { selfInfo, ordinal, sourcePath };
+    }
+
+    /**
+     * A Live Preview table widget switches cells or collapses back to raw markdown on
+     * clicks and editing/navigation keys. Keep interactions inside a rendered `.sync-embed`
+     * from reaching `.cm-table-widget` while leaving error boxes, cell padding, and
+     * Ctrl/Cmd/Alt shortcuts unobstructed.
+     */
+    isolateFromTable(host) {
+        const insideEmbed = (event) => Boolean(event.target?.closest?.('.sync-embed'));
+
+        for (const type of ['click', 'dblclick', 'pointerdown', 'mousedown', 'contextmenu']) {
+            host.addEventListener(type, (event) => {
+                if (insideEmbed(event)) event.stopPropagation();
+            });
+        }
+        for (const type of ['keydown', 'keyup', 'keypress']) {
+            host.addEventListener(type, (event) => {
+                if (insideEmbed(event) && !(event.ctrlKey || event.metaKey || event.altKey)) {
+                    event.stopPropagation();
+                }
+            });
+        }
+        for (const type of ['beforeinput', 'input', 'paste', 'cut']) {
+            host.addEventListener(type, (event) => {
+                if (insideEmbed(event)) event.stopPropagation();
+            });
+        }
     }
 
     /**
@@ -456,11 +648,11 @@ class EmbedManager {
             const { line: cleanedLine } = parsedEmbed;
             const rawOptions = parsedEmbed.rawOptions ?? parsedEmbed.options ?? {};
             const options = parsedEmbed.rawOptions ? parsedEmbed.options : this.resolveEmbedOptions(rawOptions);
-            const match = cleanedLine.match(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/);
+            const match = cleanedLine.match(/!\[\[([^\]|]+?)(?:\\?\|([^\]]*))?\]\]/);
             if (!match) return;
 
             let linkText = match[1];
-            let displayAlias = match[2]?.trim();
+            let displayAlias = match[2]?.replace(/\\\|/g, '|').trim();
             const hasDynamicPattern = /\{\{(date|time|title)/.test(linkText);
 
             if (hasDynamicPattern) {
@@ -539,6 +731,7 @@ class EmbedManager {
             const embedMeta = {
                 rawOptions,
                 isEdgeLabel: Boolean(identity.isEdgeLabel),
+                isTableCell: Boolean(identity.isTableCell),
                 host: identity.host || null,
                 edgeLabel: identity.edgeLabel || null,
                 syncContainer: identity.syncContainer || container
@@ -607,6 +800,7 @@ class EmbedManager {
                 customOptions: resolvedOptions,
                 rawOptions,
                 isEdgeLabel: Boolean(meta.isEdgeLabel),
+                isTableCell: Boolean(meta.isTableCell),
                 host: meta.host || null,
                 edgeLabel: meta.edgeLabel || null,
                 syncContainer: meta.syncContainer || null,
@@ -842,6 +1036,11 @@ class EmbedManager {
                 delete containerEl.dataset.customOptions;
             }
 
+            if (embedData.isTableCell && embedData.host && !embedData.isEdgeLabel) {
+                embedData.host.style.width = rawOptions.width !== undefined
+                    ? (toCssLength(next.width) || '')
+                    : '';
+            }
             if (embedData.isEdgeLabel && embedData.host && embedData.edgeLabel) {
                 this.applyEdgeLabelSizing(embedData.host, embedData.edgeLabel, next);
             } else if (!embedData.isEdgeLabel && rawOptions.height !== undefined) {

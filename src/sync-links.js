@@ -41,6 +41,11 @@ function isSyncLinkInner(inner) {
     return optionsOfInner(inner)['sync-embed'] === true;
 }
 
+/** Normalize table-escaped alias pipes (`\|` → `|`) in a wikilink body. */
+function normalizeLinkInner(inner) {
+    return String(inner).trim().replace(/\\\|/g, '|');
+}
+
 /** Strip a trailing `{key:value,...}` group from a link body, preserving `{{date:...}}`. */
 function stripOptionsFromInner(inner) {
     return String(inner).trim().replace(/\{[^{}\[\]\n]*\}\s*$/, '').trim();
@@ -48,7 +53,7 @@ function stripOptionsFromInner(inner) {
 
 /** Split a link body into target note path, optional section/block, alias, and dynamic flag. */
 function extractLinkTarget(inner) {
-    const stripped = stripOptionsFromInner(inner);
+    const stripped = normalizeLinkInner(stripOptionsFromInner(inner));
     const pipeIndex = stripped.indexOf('|');
     const rawTarget = (pipeIndex === -1 ? stripped : stripped.slice(0, pipeIndex)).trim();
     const alias = pipeIndex === -1 ? null : (stripped.slice(pipeIndex + 1).trim() || null);
@@ -143,7 +148,7 @@ function findOptOutEmbeds(text) {
             to: match.index + match[0].length,
             raw: match[0],
             inner,
-            cleanInner: stripOptionsFromInner(inner)
+            cleanInner: normalizeLinkInner(stripOptionsFromInner(inner))
         });
     }
     return out;
@@ -151,7 +156,7 @@ function findOptOutEmbeds(text) {
 
 /** The ```sync line form of a link body — what EmbedManager.processEmbed expects. */
 function toEmbedLine(inner) {
-    return `![[${String(inner).trim()}]]`;
+    return `![[${normalizeLinkInner(inner)}]]`;
 }
 
 /**
@@ -185,6 +190,7 @@ module.exports = {
     optionsOfInner,
     parseOptionBody,
     stripOptionsFromInner,
+    normalizeLinkInner,
     extractLinkTarget,
     isEmbeddableMarkdownTarget,
     toEmbedLine,

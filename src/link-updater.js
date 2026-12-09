@@ -287,6 +287,9 @@ class LinkUpdater {
             const index = inner.indexOf(char);
             if (index !== -1 && index < cut) cut = index;
         }
+        if (cut > 0 && inner[cut] === '|' && inner[cut - 1] === '\\') {
+            cut--;
+        }
 
         const rawPath = inner.slice(0, cut);
         const rest = inner.slice(cut);

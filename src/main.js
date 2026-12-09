@@ -5,6 +5,7 @@ const CommandInterceptor = require('./command-interceptor');
 const ReadingModeController = require('./reading-mode');
 const LinkUpdater = require('./link-updater');
 const InlineEmbeds = require('./inline-embeds');
+const SourceModel = require('./source-model');
 const SyncEmbedsSettingTab = require('./settings');
 const { promoteTitles } = require('./promote-titles');
 
@@ -25,6 +26,7 @@ const DEFAULT_SETTINGS = {
     enableCommandInterception: true,
     gapBetweenEmbeds: '16px',
     lazyLoadThreshold: '100px',
+    lazyEditors: 'inline',          // 'inline' | 'all' | 'off' — see PreviewEmbeds
     showFocusHighlight: true,
     showHeaderHints: true,           // NEW: Header hints (enforcement is always on)
     hideLinkedMentions: true,
@@ -54,7 +56,9 @@ module.exports = class SyncEmbedPlugin extends Plugin {
         await this.loadSettings();
         
         // Initialize managers
+        this.sourceModel = new SourceModel(this);
         this.embedManager = new EmbedManager(this);
+        this.embedManager.previews.register();
         this.commandInterceptor = new CommandInterceptor(this);
         this.readingMode = new ReadingModeController(this);
         this.readingMode.register();
@@ -185,6 +189,7 @@ module.exports = class SyncEmbedPlugin extends Plugin {
         if (this.embedManager) {
             this.embedManager.cleanup();
         }
+        this.sourceModel?.clear();
         
         if (this.readingMode) {
             this.readingMode.cleanup();

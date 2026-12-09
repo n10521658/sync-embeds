@@ -757,3 +757,31 @@ input.sync-setting-invalid {
 .sync-embed-optout {
   display: block;
 }
+
+/* === PREVIEW-FIRST EMBEDS (see src/preview-embeds.js) === */
+/* A static render of the embed's section, swapped for a real editor on click. */
+.sync-embed-preview {
+  cursor: text;
+  outline: none;
+  min-height: 1.5em;
+}
+
+.sync-embed-preview > :first-child {
+  margin-top: 0;
+}
+
+.sync-embed-preview > :last-child {
+  margin-bottom: 0;
+}
+
+.sync-table-host .sync-embed-preview > p {
+  margin: 0;
+}
+
+.sync-embed.sync-embed-preview-mode.sync-auto-size {
+  overflow: visible;
+}
+
+.sync-embed-preview.is-promoting {
+  opacity: 0.7;
+}

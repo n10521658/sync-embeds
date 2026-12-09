@@ -303,6 +303,19 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
+        new Setting(containerEl)
+            .setName('Load editors on click')
+            .setDesc('Show embeds as lightweight previews and only create the full editor when you click into one. Much faster for notes with many embeds, such as embeds in table cells. "Inline links only" applies this to inline [[...{sync-embed:true}]] links; ```sync blocks keep loading their editors right away.')
+            .addDropdown(dropdown => dropdown
+                .addOption('inline', 'Inline links only (default)')
+                .addOption('all', 'All embeds')
+                .addOption('off', 'Never (always load editors)')
+                .setValue(this.plugin.settings.lazyEditors || 'inline')
+                .onChange(async (value) => {
+                    this.plugin.settings.lazyEditors = value;
+                    await this.plugin.saveSettings();
+                }));
+
         // === ADVANCED SECTION ===
         containerEl.createEl('h3', { text: 'Advanced' });
 

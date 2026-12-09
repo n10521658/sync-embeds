@@ -3,10 +3,13 @@ const { EditorView } = require('@codemirror/view');
 const ViewportController = require('./viewport-controller');
 const DynamicPaths = require('./dynamic-paths');
 const FoldState = require('./fold-state');
+const PreviewEmbeds = require('./preview-embeds');
 const { findSyncLinks, normalizeLinkInner, toEmbedLine, toCssLength } = require('./sync-links');
 
 // How deep sync embeds may nest inside one another before we stop.
 const MAX_EMBED_DEPTH = 4;
+// Budget per animation frame for starting embeds that just became visible.
+const FRAME_BUDGET_MS = 8;
 
 class EmbedManager {
     constructor(plugin) {
@@ -16,9 +19,82 @@ class EmbedManager {
         this.viewportController = new ViewportController(plugin);
         this.dynamicPaths = new DynamicPaths(plugin);
         this.foldState = new FoldState(plugin);
+        this.previews = new PreviewEmbeds(this);
+        // One IntersectionObserver per rootMargin, shared by every embed.
+        this.observers = new Map();
+        this.visibilityCallbacks = new WeakMap();
+        this.jobs = [];
+        this.jobsScheduled = false;
+    }
+
+    /**
+     * Resolves once `el` comes within lazyLoadThreshold of the viewport. Elements that
+     * are display:none (e.g. lines an embedded editor hides outside its section) never
+     * resolve, so they cost nothing. Unobserved when `lifecycle` unloads.
+     */
+    whenVisible(el, lifecycle) {
+        return new Promise((resolve) => {
+            const observer = this.getObserver();
+            this.visibilityCallbacks.set(el, resolve);
+            observer.observe(el);
+            lifecycle?.register(() => {
+                observer.unobserve(el);
+                this.visibilityCallbacks.delete(el);
+            });
+        });
+    }
+
+    getObserver() {
+        const margin = this.plugin.settings.lazyLoadThreshold || '100px';
+        let observer = this.observers.get(margin);
+        if (!observer) {
+            observer = new IntersectionObserver((entries) => {
+                for (const entry of entries) {
+                    if (!entry.isIntersecting) continue;
+                    observer.unobserve(entry.target);
+                    const resolve = this.visibilityCallbacks.get(entry.target);
+                    this.visibilityCallbacks.delete(entry.target);
+                    if (resolve) this.enqueue(resolve);
+                }
+            }, { rootMargin: margin, threshold: 0 });
+            this.observers.set(margin, observer);
+        }
+        return observer;
+    }
+
+    /** Run `job` soon, spreading bursts (a table scrolling into view) across frames. */
+    enqueue(job) {
+        this.jobs.push(job);
+        if (this.jobsScheduled) return;
+        this.jobsScheduled = true;
+        const drain = () => {
+            const start = performance.now();
+            while (this.jobs.length && performance.now() - start < FRAME_BUDGET_MS) {
+                const next = this.jobs.shift();
+                try { next(); } catch (error) { console.error('Sync Embeds: job failed', error); }
+            }
+            if (this.jobs.length) {
+                requestAnimationFrame(drain);
+            } else {
+                this.jobsScheduled = false;
+            }
+        };
+        requestAnimationFrame(drain);
+    }
+
+    /** Whether this embed starts as a lightweight preview (see PreviewEmbeds). */
+    usesPreview(identity) {
+        const mode = this.plugin.settings.lazyEditors || 'inline';
+        if (mode === 'all') return true;
+        if (mode === 'inline') return Boolean(identity.inline);
+        return false;
     }
 
     cleanup() {
+        this.observers.forEach(observer => observer.disconnect());
+        this.observers.clear();
+        this.jobs = [];
+        this.previews.cleanup();
         this.activeEmbeds.forEach(embedData => {
             if (embedData.component) embedData.component.unload();
             if (embedData.leaf) embedData.leaf.detach();
@@ -158,6 +234,15 @@ class EmbedManager {
             await new Promise(resolve => requestAnimationFrame(resolve));
         }
 
+        // Everything below (table context, ordinals, the embed itself) is only worth
+        // doing for an embed the user can see. Hidden copies, e.g. the table inside an
+        // embedded editor's hidden lines, stop here and cost nothing.
+        const lifecycle = new Component();
+        lifecycle.load();
+        ctx?.addChild?.(lifecycle);
+        await this.whenVisible(host, lifecycle);
+        if (!host.isConnected || !lifecycle._loaded) return;
+
         const normalizedInner = normalizeLinkInner(inner);
         host.dataset.syncInner = normalizedInner;
 
@@ -226,7 +311,10 @@ class EmbedManager {
                 isTableCell: Boolean(tableCell),
                 host,
                 edgeLabel,
-                syncContainer
+                syncContainer,
+                lifecycle,
+                inline: true,
+                visible: true
             }
         );
     }
@@ -310,7 +398,7 @@ class EmbedManager {
         }
         if (!tableRange) return null;
 
-        const outerText = outerView.state.doc.toString();
+        const outerText = this.plugin.sourceModel.textOfDoc(outerView.state.doc);
         const sourcePath = ctx?.sourcePath
             || outerView.state.field(editorInfoField, false)?.file?.path
             || '';
@@ -321,7 +409,7 @@ class EmbedManager {
         };
 
         let ordinal = 0;
-        const defaultSyncEmbed = this.plugin.settings.defaultSyncEmbed === true;
+        const model = this.plugin.sourceModel;
         const tr = host.closest('tr');
         const tableEl = tableWidget.querySelector('table');
         const rows = tableEl
@@ -333,13 +421,7 @@ class EmbedManager {
             const sourceRowLine = rowIdx === 0
                 ? tableRange.lineStart
                 : Math.min(tableRange.lineStart + 1 + rowIdx, tableRange.lineEnd);
-            const lines = outerText.split('\n');
-            const beforeRow = lines.slice(0, sourceRowLine).join('\n');
-            ordinal = findSyncLinks(beforeRow, {
-                defaultSyncEmbed,
-                app: this.plugin.app,
-                sourcePath
-            }).filter(link => normalizeLinkInner(link.inner) === normalizedInner).length;
+            ordinal = model.countBeforeLine(outerText, sourcePath, normalizedInner, sourceRowLine);
 
             for (const el of tr.querySelectorAll('.sync-inline-host')) {
                 if (el === host) break;
@@ -349,13 +431,7 @@ class EmbedManager {
                 if (el.dataset?.syncInner === normalizedInner) ordinal++;
             }
         } else {
-            const lines = outerText.split('\n');
-            const beforeTable = lines.slice(0, tableRange.lineStart).join('\n');
-            ordinal = findSyncLinks(beforeTable, {
-                defaultSyncEmbed,
-                app: this.plugin.app,
-                sourcePath
-            }).filter(link => normalizeLinkInner(link.inner) === normalizedInner).length;
+            ordinal = model.countBeforeLine(outerText, sourcePath, normalizedInner, tableRange.lineStart);
         }
 
         return { selfInfo, ordinal, sourcePath };
@@ -629,7 +705,7 @@ class EmbedManager {
             return 'Cannot create a recursive embed of the same note.';
         }
 
-        const bounds = this.viewportController.findTargetBounds(selfInfo.text, section);
+        const bounds = this.plugin.sourceModel.bounds('self', selfInfo.text, section);
         if (!bounds.found) {
             return `${section.startsWith('^') ? 'Block' : 'Section'} not found: ${section}`;
         }
@@ -737,36 +813,61 @@ class EmbedManager {
                 syncContainer: identity.syncContainer || container
             };
 
-            const observer = new IntersectionObserver((entries) => {
-                entries.forEach(entry => {
-                    if (entry.isIntersecting) {
-                        observer.disconnect();
-                        requestAnimationFrame(() => {
-                            this.loadEmbed(
-                                embedContainer,
-                                file,
-                                section,
-                                displayAlias,
-                                ctx,
-                                placeholder,
-                                options,
-                                [...chain, embedKey],
-                                foldKey,
-                                embedMeta
-                            );
-                        });
-                    }
-                });
-            }, {
-                rootMargin: this.plugin.settings.lazyLoadThreshold,
-                threshold: 0.01 
-            });
+            // Everything this embed creates later (preview, editor, observers) hangs off
+            // one component, so it is torn down together however the embed goes away.
+            let lifecycle = identity.lifecycle;
+            if (!lifecycle) {
+                lifecycle = new Component();
+                lifecycle.load();
+                ctx?.addChild?.(lifecycle);
+            }
+            embedMeta.lifecycle = lifecycle;
 
-            observer.observe(embedContainer);
+            // Not awaited: a ```sync block creates all its embeds up front, and each one
+            // loads on its own once it scrolls into view.
+            this.startEmbed(identity, embedContainer, lifecycle, () => this.mountEmbed(
+                identity, embedContainer, file, section, displayAlias, ctx, placeholder,
+                options, [...chain, embedKey], foldKey, embedMeta, lifecycle
+            ));
 
         } catch (error) {
             console.error('Sync Embeds: Error processing embed:', error);
             this.renderError(container, `Error loading: ${error.message}`, addGap);
+        }
+    }
+
+    async startEmbed(identity, embedContainer, lifecycle, mount) {
+        try {
+            if (!identity.visible) {
+                await this.whenVisible(embedContainer, lifecycle);
+            }
+            if (!lifecycle._loaded) return;
+            await mount();
+        } catch (error) {
+            console.error('Sync Embeds: Error loading embed:', error);
+        }
+    }
+
+    async mountEmbed(identity, embedContainer, file, section, displayAlias, ctx, placeholder, options, fullChain, foldKey, embedMeta, lifecycle) {
+        if (this.usesPreview(identity)) {
+            await this.previews.mount({
+                embedContainer,
+                file,
+                section,
+                alias: displayAlias,
+                ctx,
+                placeholder,
+                options,
+                chain: fullChain,
+                foldKey,
+                meta: { ...embedMeta, lifecycle: null },
+                lifecycle
+            });
+        } else {
+            await this.loadEmbed(
+                embedContainer, file, section, displayAlias, ctx, placeholder,
+                options, fullChain, foldKey, embedMeta
+            );
         }
     }
 
@@ -805,7 +906,20 @@ class EmbedManager {
                 edgeLabel: meta.edgeLabel || null,
                 syncContainer: meta.syncContainer || null,
                 sourcePath: ctx.sourcePath,
-                foldKey
+                foldKey,
+                caret: meta.caret || null
+            };
+
+            // Tie the leaf to the embed's lifecycle right away, so an embed torn down
+            // while its editor is still loading (fast scrolling) doesn't leak the leaf.
+            const owner = meta.lifecycle || null;
+            if (owner) owner.addChild(component);
+            const abandoned = () => !embedContainer.isConnected || (owner && !owner._loaded);
+            const abandon = () => {
+                if (owner && owner._loaded) owner.removeChild(component);
+                else component.unload();
+                leaf.detach();
+                return null;
             };
 
             component.addChild(new (class extends Component {
@@ -830,6 +944,7 @@ class EmbedManager {
             if (leaf.containerEl) leaf.containerEl.dataset.syncEmbedChain = chainJSON;
 
             await leaf.openFile(file, { state: { mode: 'source' } });
+            if (abandoned()) return abandon();
             const view = leaf.view;
 
             if (!(view instanceof MarkdownView)) {
@@ -885,6 +1000,7 @@ class EmbedManager {
                 }
 
                 await this.viewportController.setupSectionViewport(embedData);
+                if (abandoned()) return abandon();
             }
 
             // UNIFIED HEADER/TITLE LOGIC
@@ -904,7 +1020,7 @@ class EmbedManager {
 
             placeholder.replaceWith(view.containerEl);
             embedContainer.removeClass('sync-embed-loading');
-            ctx.addChild(component);
+            if (!owner) ctx.addChild(component);
 
             // Only measurable now that the editor is on the page and has a font.
             if (embedContainer.hasClass('sync-marker-text') && resolvedOptions.marker) {
@@ -919,10 +1035,16 @@ class EmbedManager {
                 this.viewportController.remeasureViewport(embedData);
             }
 
+            if (embedData.caret && !section) {
+                this.viewportController.placeCaret(embedData);
+            }
+
+            return embedData;
         } catch (error) {
             console.error('Sync Embeds: Error loading embed:', error);
             placeholder.setText(`Error: ${error.message}`);
             placeholder.addClass('sync-embed-error');
+            return null;
         }
     }
 

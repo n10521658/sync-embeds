@@ -156,13 +156,12 @@ class InlineEmbeds {
             seenHere.set(normalizedInner, repeat + 1);
             let ordinal = repeat;
             if (effectiveSectionInfo) {
-                const lines = effectiveSectionInfo.text.split('\n');
-                const before = lines.slice(0, effectiveSectionInfo.lineStart).join('\n');
-                ordinal += findSyncLinks(before, {
-                    defaultSyncEmbed,
-                    app: this.plugin.app,
-                    sourcePath: ctx.sourcePath
-                }).filter(link => normalizeLinkInner(link.inner) === normalizedInner).length;
+                ordinal += this.plugin.sourceModel.countBeforeLine(
+                    effectiveSectionInfo.text,
+                    ctx.sourcePath,
+                    normalizedInner,
+                    effectiveSectionInfo.lineStart
+                );
             }
 
             this.plugin.embedManager.renderInlineEmbed(inner, host, ctx, {
@@ -179,23 +178,37 @@ class InlineEmbeds {
 
         const isLivePreview = (state) => state.field(editorLivePreviewField, false) === true;
 
+        // findSyncLinks over the whole note, cached per text: the field rebuilds on
+        // every selection change, which must not re-scan an unchanged document.
+        let lastText = null;
+        let lastKey = null;
+        let lastLinks = null;
+        let lastOptOuts = null;
+
         const build = (state) => {
             if (!isLivePreview(state)) return Decoration.none;
-            const text = state.doc.toString();
+            const text = manager.plugin.sourceModel.textOfDoc(state.doc);
             if (!text.includes('[[')) return Decoration.none;
 
             const defaultSyncEmbed = manager.plugin.settings.defaultSyncEmbed === true;
             const sourcePath = state.field(editorInfoField, false)?.file?.path
                 || manager.plugin.app?.workspace?.getActiveFile?.()?.path
                 || '';
-            const links = findSyncLinks(text, {
-                defaultSyncEmbed,
-                app: manager.plugin.app,
-                sourcePath
-            });
-            const optOuts = (defaultSyncEmbed || text.includes('sync-embed'))
-                ? findOptOutEmbeds(text)
-                : [];
+            const key = `${defaultSyncEmbed}|${sourcePath}`;
+            if (text !== lastText || key !== lastKey) {
+                lastText = text;
+                lastKey = key;
+                lastLinks = findSyncLinks(text, {
+                    defaultSyncEmbed,
+                    app: manager.plugin.app,
+                    sourcePath
+                });
+                lastOptOuts = (defaultSyncEmbed || text.includes('sync-embed'))
+                    ? findOptOutEmbeds(text)
+                    : [];
+            }
+            const links = lastLinks;
+            const optOuts = lastOptOuts;
             if (links.length === 0 && optOuts.length === 0) return Decoration.none;
 
             const tree = syntaxTree(state);
@@ -287,7 +300,7 @@ class SyncLinkWidget extends WidgetType {
             if (!inTableWidget) {
                 try {
                     const pos = view.posAtDOM(host);
-                    const text = view.state.doc.toString();
+                    const text = this.plugin.sourceModel.textOfDoc(view.state.doc);
                     const line = view.state.doc.lineAt(pos);
                     selfInfo = { text, lineStart: line.number - 1, lineEnd: line.number - 1 };
                     ordinal = occurrencesBefore(text, this.raw, pos);

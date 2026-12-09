@@ -8,7 +8,9 @@ class ViewportController {
     async setupSectionViewport(embedData) {
         const { view, editor, file, section } = embedData;
 
-        await new Promise(resolve => setTimeout(resolve, 100));
+        // A click-promoted preview is waiting on this; one frame is enough for the
+        // editor to have its DOM. Eagerly loaded embeds keep the longer settle time.
+        await new Promise(resolve => embedData.caret ? requestAnimationFrame(resolve) : setTimeout(resolve, 100));
 
         const content = editor.getValue();
         const sectionInfo = this.findTargetBounds(content, section);
@@ -510,8 +512,51 @@ ${bottomRule}
             const pos = { line: startLine + 1, ch: 0 };
             // scrollIntoView takes an EditorRange, not a position.
             editor.scrollIntoView({ from: pos, to: pos }, true);
-            editor.setCursor(pos);
-        }, 150);
+            if (embedData.caret) {
+                // Promoted from a preview by a click: put the caret where the user
+                // clicked (once the editor has laid out), not at the section start.
+                requestAnimationFrame(() => this.placeCaret(embedData));
+            } else {
+                editor.setCursor(pos);
+            }
+        }, embedData.caret ? 0 : 150);
+    }
+
+    /**
+     * Focus a just-promoted embed editor and place its caret at the click position
+     * recorded on the preview (embedData.caret = {x, y} or {focusOnly: true}).
+     * Falls back to the start of the editable region.
+     */
+    placeCaret(embedData) {
+        const { editor, caret, sectionInfo } = embedData;
+        embedData.caret = null;
+        const cm = editor?.cm;
+        if (!cm || !caret) return;
+
+        const doc = cm.state.doc;
+        let anchor = null;
+        if (typeof caret.x === 'number') {
+            try {
+                anchor = cm.posAtCoords({ x: caret.x, y: caret.y }, false);
+            } catch {
+                anchor = null;
+            }
+        }
+
+        if (sectionInfo) {
+            const firstLine = Math.min(doc.lines, Math.max(1, sectionInfo.startLine + 2));
+            const lastLine = Math.min(doc.lines, Math.max(firstLine, sectionInfo.endLine));
+            const min = doc.line(firstLine).from;
+            const max = doc.line(lastLine).to;
+            if (anchor === null || anchor < min || anchor > max) {
+                anchor = caret.focusOnly ? min : Math.min(max, Math.max(min, anchor ?? max));
+            }
+        } else if (anchor === null) {
+            anchor = 0;
+        }
+
+        cm.dispatch({ selection: { anchor } });
+        cm.focus();
     }
 
     /**

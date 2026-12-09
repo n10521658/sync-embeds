@@ -45,7 +45,7 @@
   padding-top: 0 !important;
 }
 
-.sync-embed.sync-seamless .sync-embed-header {
+.sync-embed.sync-seamless .sync-embed-header:not(.is-sticky) {
   padding: 0 !important;
 }
 
@@ -715,4 +715,21 @@ body.sync-embeds-hide-linked-mentions .sync-embed .embedded-backlinks {
   margin: 0;
   min-height: 100%;
   box-sizing: border-box;
+}
+
+/* === SETTINGS & INLINE OPT-OUT === */
+.sync-settings-section-desc {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  margin-top: -6px;
+  margin-bottom: 12px;
+}
+
+input.sync-setting-invalid {
+  border-color: var(--text-error) !important;
+  box-shadow: 0 0 0 1px var(--text-error) !important;
+}
+
+.sync-embed-optout {
+  display: block;
 }

@@ -60,10 +60,11 @@ class ReadingModeController {
      *   false     — embeds explicitly opt out
      *   undefined — no embed sets readingMode; caller falls back to the global setting
      */
-    getReadingModePreference(content) {
+    getReadingModePreference(content, sourcePath = '') {
         let anyTrue = false;
         let anyFalse = false;
         let inSyncBlock = false;
+        const defaultSyncEmbed = this.plugin.settings.defaultSyncEmbed === true;
 
         for (const rawLine of content.split('\n')) {
             const line = rawLine.trim();
@@ -72,8 +73,12 @@ class ReadingModeController {
                     inSyncBlock = true;
                     continue;
                 }
-                // Inline [[link{sync-embed:true,readingMode:...}]] outside a block.
-                for (const link of findSyncLinks(line)) {
+                // Inline [[link{sync-embed:true,readingMode:...}]] (or default markdown embeds) outside a block.
+                for (const link of findSyncLinks(line, {
+                    defaultSyncEmbed,
+                    app: this.plugin.app,
+                    sourcePath
+                })) {
                     const value = optionsOfInner(link.inner).readingMode;
                     if (value === true) anyTrue = true;
                     else if (value === false) anyFalse = true;
@@ -98,7 +103,7 @@ class ReadingModeController {
 
     async noteWantsReadingMode(file) {
         const content = await this.plugin.app.vault.cachedRead(file);
-        const preference = this.getReadingModePreference(content);
+        const preference = this.getReadingModePreference(content, file.path);
         if (preference !== undefined) return preference;
         return this.plugin.settings.openSyncNotesInReadingMode === true;
     }

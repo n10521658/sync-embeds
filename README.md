@@ -132,32 +132,32 @@ Create embeds that automatically adapt to the current context. Perfect for templ
 
 ### Custom Options
 
-Override global settings for individual embeds. Options go in curly braces just before the closing `]]` — with or without an alias:
+Configure vault-wide defaults for every option under **Settings → Sync Embeds → Default Embed Flags**. Out of the box, `seamless` defaults to `true` and `block-ids` defaults to `false`; any option written inside curly braces before the closing `]]` overrides the configured default for that embed — with or without an alias:
 
 ````markdown
 ```sync
 ![[Long Note|Compact View{height:300px}]]
 ![[Reference|Full Height{maxHeight:none,title:false}]]
-![[Note#Header{seamless:true,marker:1.}]]
+![[Note#Header{seamless:false,marker:1.}]]
 ```
 ````
 
 **Available options:**
-- `sync-embed` — `true` turns a wikilink outside a sync block into a sync embed (see above)
+- `sync-embed` — `true` turns a wikilink outside a sync block into a sync embed; when enabled as the default in settings, standard `![[Note]]` markdown embeds render as live sync embeds unless overridden with `sync-embed:false`
 - `height` — Set fixed height (e.g., `400px`, `60vh`; a bare number is pixels)
 - `width` — Canvas edge labels only: width of the embed's box (a bare number is pixels)
 - `maxHeight` — Set maximum height before scrolling
 - `title` — Show/hide title (`true` or `false`)
-- `callout` — Force callout style with a sticky, foldable header
-- `collapse` — Start collapsed (requires callout style)
-- `box` — `false` drops the bounding box but keeps the padding
-- `seamless` — `true` dissolves the block entirely: no box, no padding, no vertical offset, so the embedded text sits in the note as if it were typed there. Also hides the title unless you pass `title:true`.
-- `marker` — Restyle an embedded list item's bullet (see below)
-- `marker-indent` — Re-nest the embed's list lines by a whole number of list levels (`1`, `-1`)
-- `block-ids` — `false` hides the trailing `^blockid` tags in the embed
+- `callout` — Force callout style with a sticky, foldable header (`true` or `false`)
+- `collapse` — Start collapsed (requires callout style; `true` or `false`)
+- `box` — `false` drops the bounding box but keeps the padding (`true` or `false`)
+- `seamless` — `true` (default) dissolves the block entirely: no box, no padding, no vertical offset, so the embedded text sits in the note as if it were typed there. Also hides the title unless you pass `title:true` or set "Show title" to "Always show". Pass `seamless:false` to restore the container.
+- `marker` — Restyle an embedded list item's bullet (see below; pass `marker:true` to keep the source marker when a default marker is set)
+- `marker-indent` — Re-nest the embed's list lines by a whole number of list levels (`1`, `-1`, `0`)
+- `block-ids` — Show or hide trailing `^blockid` tags in the embed (`false` by default; pass `block-ids:true` to reveal them)
 - `readingMode` — `true` opens the host note in reading mode, returning to live preview when you leave it. If embeds in the same note disagree, `true` wins over `false`. Notes without this option follow the "Open notes in reading mode" setting.
 
-`box` and `seamless` restyle the sync block as a whole, so they only take effect when every embed in the block sets them.
+`box` and `seamless` restyle the sync block as a whole, so they only take effect when every embed in the block sets them (either explicitly or via defaults).
 
 ### Seamless Blocks
 
@@ -206,16 +206,17 @@ lifted out of a deeply nested list can sit flush with the host note's list:
 
 ### Hiding Block IDs
 
-A block embed carries the `^blockid` that tags it in the source. Hide it with:
+A block embed carries the `^blockid` that tags it in the source. By default, block IDs are hidden (`block-ids:false`). To show or hide them per embed:
 
 ````markdown
 ```sync
 ![[Tasks#^step-one{block-ids:false}]]
+![[Tasks#^step-two{block-ids:true}]]
 ```
 ````
 
 The id is only hidden, never removed — the source note keeps it, so the block reference still
-resolves.
+resolves. Change the vault-wide default under **Settings → Sync Embeds → Default Embed Flags**.
 
 ---
 

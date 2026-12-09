@@ -11,9 +11,17 @@ const { promoteTitles } = require('./promote-titles');
 const DEFAULT_SETTINGS = {
     embedHeight: 'auto',
     maxEmbedHeight: 'none',
+    defaultWidth: '400px',
     collapsePropertiesByDefault: true,
     showInlineTitle: true,
     renderAsCallout: false,
+    defaultCollapse: false,
+    defaultBox: true,
+    defaultSeamless: true,
+    defaultBlockIds: false,
+    defaultMarker: '',
+    defaultMarkerIndent: 0,
+    defaultSyncEmbed: false,
     enableCommandInterception: true,
     gapBetweenEmbeds: '16px',
     lazyLoadThreshold: '100px',
@@ -28,14 +36,18 @@ const DEFAULT_SETTINGS = {
 module.exports = class SyncEmbedPlugin extends Plugin {
     constructor(app, manifest) {
         super(app, manifest);
-        this.settings = DEFAULT_SETTINGS;
+        this.settings = { ...DEFAULT_SETTINGS };
         this.DEFAULT_SETTINGS = DEFAULT_SETTINGS; // Expose for settings tab
         this.embedManager = null;
         this.commandInterceptor = null;
         this.readingMode = null;
         this.linkUpdater = null;
+        this.inlineEmbeds = null;
         this.currentFocusedEmbed = null;
         this.uninstallers = [];
+        this._rerenderTimer = null;
+        this._lastDefaultSyncEmbed = false;
+        this._lastReadingModeDefault = false;
     }
 
     async onload() {
@@ -159,6 +171,11 @@ module.exports = class SyncEmbedPlugin extends Plugin {
 
     onunload() {
         this.log('Unloading Sync Embeds plugin');
+
+        if (this._rerenderTimer) {
+            clearTimeout(this._rerenderTimer);
+            this._rerenderTimer = null;
+        }
         
         // Clean up command interception
         this.uninstallers.forEach(uninstall => uninstall());
@@ -406,6 +423,8 @@ module.exports = class SyncEmbedPlugin extends Plugin {
     // Settings management
     async loadSettings() {
         this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+        this._lastDefaultSyncEmbed = this.settings.defaultSyncEmbed === true;
+        this._lastReadingModeDefault = this.settings.openSyncNotesInReadingMode === true;
     }
 
     async saveSettings() {
@@ -413,6 +432,32 @@ module.exports = class SyncEmbedPlugin extends Plugin {
         this.refreshAllEmbeds();
         this.updateFocusHighlight();
         this.updateLinkedMentions();
+
+        const nextSyncEmbed = this.settings.defaultSyncEmbed === true;
+        if (nextSyncEmbed !== this._lastDefaultSyncEmbed) {
+            this._lastDefaultSyncEmbed = nextSyncEmbed;
+            this.inlineEmbeds?.refreshLivePreview();
+            this.schedulePreviewRerender();
+        }
+
+        const nextReadingMode = this.settings.openSyncNotesInReadingMode === true;
+        if (nextReadingMode !== this._lastReadingModeDefault) {
+            this._lastReadingModeDefault = nextReadingMode;
+            this.readingMode?.reconcile();
+        }
+    }
+
+    schedulePreviewRerender() {
+        if (this._rerenderTimer) clearTimeout(this._rerenderTimer);
+        this._rerenderTimer = setTimeout(() => {
+            this._rerenderTimer = null;
+            this.app?.workspace?.iterateAllLeaves?.((leaf) => {
+                const view = leaf.view;
+                if (view instanceof MarkdownView && view.getMode?.() === 'preview') {
+                    view.previewMode?.rerender(true);
+                }
+            });
+        }, 250);
     }
 
     updateFocusHighlight() {
@@ -432,13 +477,7 @@ module.exports = class SyncEmbedPlugin extends Plugin {
     }
 
     refreshAllEmbeds() {
-        // Update CSS variables for all sync containers
-        document.querySelectorAll('.sync-container').forEach(container => {
-            container.style.setProperty('--sync-embed-height', this.settings.embedHeight);
-            container.style.setProperty('--sync-max-height', this.settings.maxEmbedHeight);
-            container.style.setProperty('--sync-gap', this.settings.gapBetweenEmbeds);
-        });
-        
+        this.embedManager?.refreshAllEmbeds();
         this.log('Refreshed all embeds with new settings');
     }
 

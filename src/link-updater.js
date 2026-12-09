@@ -1,5 +1,5 @@
 const { TFolder, TFile, Notice } = require('obsidian');
-const { LINK_PATTERN, isSyncLinkInner } = require('./sync-links');
+const { LINK_PATTERN, isSyncLinkInner, optionsOfInner } = require('./sync-links');
 
 // Renames arrive one event per affected file, and a folder rename can produce a
 // burst of them. Coalesce a burst into a single vault pass.
@@ -77,9 +77,8 @@ class LinkUpdater {
                 continue;
             }
 
-            // Cheap bail-out: no fenced sync block and no inline sync link, nothing
-            // we own in this note.
-            if (!content.includes('sync-embed')
+            // Cheap bail-out: no fenced sync block and no managed inline sync link.
+            if (!this.mayContainManagedInlineLink(content)
                 && !/(^|\n)[ \t]*(`{3,}|~{3,})[ \t]*sync[ \t]*(\n|$)/i.test(content)) continue;
 
             const preview = this.rewriteContent(content, renames, file.path);
@@ -178,13 +177,28 @@ class LinkUpdater {
         return { line: rewritten, count };
     }
 
+    mayContainManagedInlineLink(text) {
+        if (typeof text !== 'string') return false;
+        if (text.includes('sync-embed')) return true;
+        return this.plugin.settings.defaultSyncEmbed === true && text.includes('}]]');
+    }
+
+    shouldRewriteInlineLink(bang, inner) {
+        if (isSyncLinkInner(inner)) return true;
+        return (
+            this.plugin.settings.defaultSyncEmbed === true &&
+            bang === '!' &&
+            optionsOfInner(inner)['sync-embed'] !== false
+        );
+    }
+
     /** Rewrite the inline sync links (`[[…{sync-embed:true}]]`, with or without `!`) of a line. */
     rewriteInlineLine(line, renames, sourcePath) {
-        if (!line.includes('sync-embed')) return { line, count: 0 };
+        if (!this.mayContainManagedInlineLink(line)) return { line, count: 0 };
         let count = 0;
         const pattern = new RegExp(LINK_PATTERN.source, 'g');
         const rewritten = line.replace(pattern, (full, bang, inner) => {
-            if (!isSyncLinkInner(inner)) return full;
+            if (!this.shouldRewriteInlineLink(bang, inner)) return full;
             const updated = this.rewriteInner(inner, renames, sourcePath);
             if (updated === null) return full;
             count++;
@@ -228,7 +242,7 @@ class LinkUpdater {
                 const live = openCanvases.get(file.path);
                 if (live) {
                     const data = live.getData();
-                    if (!JSON.stringify(data).includes('sync-embed')) continue;
+                    if (!this.mayContainManagedInlineLink(JSON.stringify(data))) continue;
                     const links = rewriteData(data, file.path);
                     if (links === 0) continue;
                     live.setData(data);
@@ -239,7 +253,7 @@ class LinkUpdater {
                 }
 
                 const content = await app.vault.cachedRead(file);
-                if (!content.includes('sync-embed')) continue;
+                if (!this.mayContainManagedInlineLink(content)) continue;
                 let links = 0;
                 await app.vault.process(file, (text) => {
                     const data = JSON.parse(text);

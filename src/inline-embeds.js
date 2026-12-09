@@ -1,8 +1,18 @@
-const { Component, editorInfoField, editorLivePreviewField } = require('obsidian');
-const { StateField, Prec } = require('@codemirror/state');
+const { Component, MarkdownRenderer, editorInfoField, editorLivePreviewField } = require('obsidian');
+const { StateField, StateEffect, Prec } = require('@codemirror/state');
 const { Decoration, EditorView, WidgetType } = require('@codemirror/view');
 const { syntaxTree } = require('@codemirror/language');
-const { findSyncLinks, isSyncLinkInner, occurrencesBefore } = require('./sync-links');
+const {
+    findSyncLinks,
+    findOptOutEmbeds,
+    isSyncLinkInner,
+    optionsOfInner,
+    stripOptionsFromInner,
+    isEmbeddableMarkdownTarget,
+    occurrencesBefore
+} = require('./sync-links');
+
+const refreshSyncLinksEffect = StateEffect.define();
 
 /**
  * Inline sync links (see sync-links.js) outside ```sync blocks:
@@ -23,6 +33,15 @@ class InlineEmbeds {
         const plugin = this.plugin;
         plugin.registerMarkdownPostProcessor((el, ctx) => this.postProcess(el, ctx));
         plugin.registerEditorExtension(Prec.highest(this.createLivePreviewField()));
+    }
+
+    refreshLivePreview() {
+        this.plugin.app?.workspace?.iterateAllLeaves?.((leaf) => {
+            const cm = leaf.view?.editor?.cm;
+            if (cm?.dispatch) {
+                cm.dispatch({ effects: refreshSyncLinksEffect.of(null) });
+            }
+        });
     }
 
     // ---------- reading view ----------
@@ -50,10 +69,23 @@ class InlineEmbeds {
         return null;
     }
 
+    buildDefaultEmbedInner(el) {
+        const target = el.getAttribute('src') || '';
+        const alias = el.getAttribute('alt') || '';
+        if (!target) return null;
+        if (!alias) return target;
+        const hasOptionsOnAlias = /\{[^{}\[\]\n]*\}$/.test(alias.trim());
+        if (hasOptionsOnAlias || (alias !== target && alias !== target.replace('#', ' > '))) {
+            return `${target}|${alias}`;
+        }
+        return target;
+    }
+
     postProcess(el, ctx) {
         const candidates = el.querySelectorAll('.internal-embed, a.internal-link');
         if (candidates.length === 0) return;
 
+        const defaultSyncEmbed = this.plugin.settings.defaultSyncEmbed === true;
         let sectionInfo = null;
         let sectionInfoRead = false;
         const seenHere = new Map();
@@ -61,8 +93,48 @@ class InlineEmbeds {
         for (const candidate of candidates) {
             // Embeds already turned into sync embeds, or anything inside one (those
             // belong to the embedded editor, not to this render pass).
-            if (candidate.closest('.sync-container, .sync-inline-host')) continue;
-            const inner = this.innerOf(candidate);
+            if (candidate.closest('.sync-container, .sync-inline-host, .sync-embed-optout')) continue;
+
+            const isEmbedEl = candidate.matches('.internal-embed');
+            if (isEmbedEl) {
+                const target = candidate.getAttribute('src') || '';
+                const alias = candidate.getAttribute('alt') || '';
+                const targetOptOut = optionsOfInner(target)['sync-embed'] === false;
+                const aliasOptOut = alias && alias !== target && optionsOfInner(alias)['sync-embed'] === false;
+
+                if (targetOptOut || aliasOptOut) {
+                    if (targetOptOut) {
+                        const cleanInner = stripOptionsFromInner(target);
+                        const wrapper = createDiv('sync-embed-optout');
+                        const comp = new Component();
+                        comp.load();
+                        ctx.addChild(comp);
+                        candidate.replaceWith(wrapper);
+                        MarkdownRenderer.render(
+                            this.plugin.app,
+                            `![[${cleanInner}]]`,
+                            wrapper,
+                            ctx.sourcePath,
+                            comp
+                        ).catch(error => console.error('Sync Embeds: opt-out embed failed', error));
+                    }
+                    continue;
+                }
+            }
+
+            let inner = this.innerOf(candidate);
+            if (
+                !inner &&
+                defaultSyncEmbed &&
+                isEmbedEl &&
+                !candidate.matches('.media-embed, .image-embed, .audio-embed, .video-embed, .pdf-embed, .canvas-embed')
+            ) {
+                const candidateInner = this.buildDefaultEmbedInner(candidate);
+                if (candidateInner && isEmbeddableMarkdownTarget(candidateInner, this.plugin.app, ctx.sourcePath)) {
+                    inner = candidateInner;
+                }
+            }
+
             if (!inner) continue;
 
             if (!sectionInfoRead) {
@@ -80,7 +152,11 @@ class InlineEmbeds {
             if (sectionInfo) {
                 const lines = sectionInfo.text.split('\n');
                 const before = lines.slice(0, sectionInfo.lineStart).join('\n');
-                ordinal += findSyncLinks(before).filter(link => link.inner === inner).length;
+                ordinal += findSyncLinks(before, {
+                    defaultSyncEmbed,
+                    app: this.plugin.app,
+                    sourcePath: ctx.sourcePath
+                }).filter(link => link.inner === inner).length;
             }
 
             this.plugin.embedManager.renderInlineEmbed(inner, host, ctx, {
@@ -100,34 +176,58 @@ class InlineEmbeds {
         const build = (state) => {
             if (!isLivePreview(state)) return Decoration.none;
             const text = state.doc.toString();
-            const links = findSyncLinks(text);
-            if (links.length === 0) return Decoration.none;
+            if (!text.includes('[[')) return Decoration.none;
 
+            const defaultSyncEmbed = manager.plugin.settings.defaultSyncEmbed === true;
             const sourcePath = state.field(editorInfoField, false)?.file?.path ?? '';
+            const links = findSyncLinks(text, {
+                defaultSyncEmbed,
+                app: manager.plugin.app,
+                sourcePath
+            });
+            const optOuts = (defaultSyncEmbed || text.includes('sync-embed'))
+                ? findOptOutEmbeds(text)
+                : [];
+            if (links.length === 0 && optOuts.length === 0) return Decoration.none;
+
             const tree = syntaxTree(state);
             const ranges = [];
 
-            for (const link of links) {
+            const placeDecoration = (from, to, widget) => {
                 // Links inside code (```sync blocks included — they render
                 // themselves) or inline code are plain text.
-                const nodeName = tree.resolveInner(link.from, 1).name || '';
-                if (/code|math|comment/i.test(nodeName)) continue;
+                const nodeName = tree.resolveInner(from, 1).name || '';
+                if (/code|math|comment/i.test(nodeName)) return;
                 // The cursor touching the link shows its source, so it can be edited.
-                if (state.selection.ranges.some(r => r.from <= link.to && r.to >= link.from)) continue;
+                if (state.selection.ranges.some(r => r.from <= to && r.to >= from)) return;
 
-                const widget = new SyncLinkWidget(manager.plugin, link.inner, sourcePath, link.raw);
                 // A link alone on its line becomes a block widget over the whole line.
                 // Obsidian draws its own (block) embed widget for a lone `![[...]]`
                 // line, and only a block replacement takes that line over.
-                const line = state.doc.lineAt(link.from);
-                const alone = line.to >= link.to
-                    && line.text.slice(0, link.from - line.from).trim() === ''
-                    && line.text.slice(link.to - line.from).trim() === '';
+                const line = state.doc.lineAt(from);
+                const alone = line.to >= to
+                    && line.text.slice(0, from - line.from).trim() === ''
+                    && line.text.slice(to - line.from).trim() === '';
                 if (alone) {
                     ranges.push(Decoration.replace({ widget, block: true }).range(line.from, line.to));
                 } else {
-                    ranges.push(Decoration.replace({ widget }).range(link.from, link.to));
+                    ranges.push(Decoration.replace({ widget }).range(from, to));
                 }
+            };
+
+            for (const link of links) {
+                placeDecoration(
+                    link.from,
+                    link.to,
+                    new SyncLinkWidget(manager.plugin, link.inner, sourcePath, link.raw)
+                );
+            }
+            for (const link of optOuts) {
+                placeDecoration(
+                    link.from,
+                    link.to,
+                    new SyncOptOutWidget(manager.plugin, link.cleanInner, sourcePath)
+                );
             }
             return Decoration.set(ranges, true);
         };
@@ -136,7 +236,8 @@ class InlineEmbeds {
             create: build,
             update(value, tr) {
                 const modeChanged = isLivePreview(tr.startState) !== isLivePreview(tr.state);
-                if (tr.docChanged || tr.selection || modeChanged) return build(tr.state);
+                const refreshed = tr.effects.some(e => e.is(refreshSyncLinksEffect));
+                if (tr.docChanged || tr.selection || modeChanged || refreshed) return build(tr.state);
                 return value;
             },
             provide: field => EditorView.decorations.from(field)
@@ -198,6 +299,41 @@ class SyncLinkWidget extends WidgetType {
     ignoreEvent() {
         // Events inside the embed belong to the embedded editor, not the host one.
         return true;
+    }
+}
+
+class SyncOptOutWidget extends WidgetType {
+    constructor(plugin, cleanInner, sourcePath) {
+        super();
+        this.plugin = plugin;
+        this.cleanInner = cleanInner;
+        this.sourcePath = sourcePath;
+    }
+
+    eq(other) {
+        return other instanceof SyncOptOutWidget
+            && other.cleanInner === this.cleanInner
+            && other.sourcePath === this.sourcePath;
+    }
+
+    toDOM() {
+        const wrapper = createDiv('sync-embed-optout');
+        const component = new Component();
+        component.load();
+        wrapper.syncOptOutComponent = component;
+        MarkdownRenderer.render(
+            this.plugin.app,
+            `![[${this.cleanInner}]]`,
+            wrapper,
+            this.sourcePath,
+            component
+        ).catch(error => console.error('Sync Embeds: opt-out embed failed', error));
+        return wrapper;
+    }
+
+    destroy(dom) {
+        dom.syncOptOutComponent?.unload();
+        dom.syncOptOutComponent = null;
     }
 }
 

@@ -41,10 +41,104 @@ class EmbedManager {
 
     createSyncContainer(el) {
         const syncContainer = el.createDiv('sync-container');
-        syncContainer.style.setProperty('--sync-embed-height', this.plugin.settings.embedHeight);
-        syncContainer.style.setProperty('--sync-max-height', this.plugin.settings.maxEmbedHeight);
-        syncContainer.style.setProperty('--sync-gap', this.plugin.settings.gapBetweenEmbeds);
+        syncContainer.style.setProperty('--sync-embed-height', toCssLength(this.plugin.settings.embedHeight) || 'auto');
+        syncContainer.style.setProperty('--sync-max-height', toCssLength(this.plugin.settings.maxEmbedHeight) || 'none');
+        syncContainer.style.setProperty('--sync-gap', toCssLength(this.plugin.settings.gapBetweenEmbeds) || '16px');
         return syncContainer;
+    }
+
+    /**
+     * Merge per-embed options from `{key:value}` with plugin defaults.
+     * Explicit per-embed options always win; `parseEmbedOptions` stays raw so callers
+     * like ReadingModeController can distinguish an explicit `{readingMode:false}`
+     * from an omitted option.
+     */
+    resolveEmbedOptions(rawOptions = {}) {
+        const s = this.plugin.settings || {};
+        const resolved = { ...rawOptions };
+
+        if (resolved.height === undefined && s.embedHeight !== undefined) {
+            resolved.height = s.embedHeight;
+        }
+        if (resolved.maxHeight === undefined && s.maxEmbedHeight !== undefined) {
+            resolved.maxHeight = s.maxEmbedHeight;
+        }
+        if (resolved.width === undefined && s.defaultWidth !== undefined) {
+            resolved.width = s.defaultWidth;
+        }
+        if (resolved.callout === undefined) {
+            resolved.callout = s.renderAsCallout === true;
+        }
+        if (resolved.collapse === undefined) {
+            resolved.collapse = s.defaultCollapse === true;
+        }
+        if (resolved.box === undefined) {
+            resolved.box = s.defaultBox !== false;
+        }
+        if (resolved.seamless === undefined) {
+            resolved.seamless = s.defaultSeamless === true;
+        }
+        if (resolved['block-ids'] === undefined) {
+            resolved['block-ids'] = s.defaultBlockIds !== false;
+        }
+        if (
+            rawOptions.marker === undefined &&
+            s.defaultMarker !== '' &&
+            s.defaultMarker !== undefined &&
+            s.defaultMarker !== true
+        ) {
+            resolved.marker = s.defaultMarker;
+        }
+        if (
+            rawOptions['marker-indent'] === undefined &&
+            s.defaultMarkerIndent !== 0 &&
+            s.defaultMarkerIndent !== undefined &&
+            s.defaultMarkerIndent !== '' &&
+            parseInt(s.defaultMarkerIndent, 10) !== 0
+        ) {
+            resolved['marker-indent'] = s.defaultMarkerIndent;
+        }
+
+        if (rawOptions.title === undefined) {
+            if (resolved.seamless === true) {
+                resolved.title = s.showInlineTitle === 'always';
+            } else {
+                resolved.title = s.showInlineTitle !== false;
+            }
+        } else {
+            resolved.title = rawOptions.title === true;
+        }
+
+        return resolved;
+    }
+
+    applyEdgeLabelSizing(host, edgeLabel, options) {
+        const width = toCssLength(options.width) || '400px';
+        const height = toCssLength(options.height);
+        host.style.width = width;
+        // Advanced Canvas' markdown labels cap their own box with these.
+        edgeLabel.style.setProperty('--ac-markdown-label-max-width', width);
+        if (height && height !== 'auto') {
+            host.style.height = height;
+            edgeLabel.style.setProperty('--ac-markdown-label-max-height', height);
+        } else {
+            host.style.height = '';
+            edgeLabel.style.setProperty('--ac-markdown-label-max-height', 'none');
+        }
+    }
+
+    applyContainerStyleClasses(syncContainer, resolvedOptionsList) {
+        syncContainer.removeClass('sync-seamless', 'sync-no-box');
+        if (!resolvedOptionsList || resolvedOptionsList.length === 0) return;
+
+        // {seamless:true} and {box:false} strip chrome from the block as a whole, so
+        // they only take effect when every embed in the block asks for it — one embed
+        // cannot remove a border it shares with its siblings.
+        if (resolvedOptionsList.every(options => options.seamless === true)) {
+            syncContainer.addClass('sync-seamless');
+        } else if (resolvedOptionsList.every(options => options.box === false)) {
+            syncContainer.addClass('sync-no-box');
+        }
     }
 
     /**
@@ -65,34 +159,42 @@ class EmbedManager {
 
         const rawLine = toEmbedLine(inner);
         const parsed = this.parseEmbedOptions(rawLine);
-        const options = parsed.options;
+        const rawOptions = parsed.options;
+        const options = this.resolveEmbedOptions(rawOptions);
 
         const edgeLabel = host.closest('.canvas-path-label');
         if (edgeLabel) {
             host.addClass('sync-edge-host');
             edgeLabel.addClass('sync-edge-label');
-            const width = toCssLength(options.width) || '400px';
-            const height = toCssLength(options.height);
-            host.style.width = width;
-            if (height) host.style.height = height;
-            // Advanced Canvas' markdown labels cap their own box with these.
-            edgeLabel.style.setProperty('--ac-markdown-label-max-width', width);
-            edgeLabel.style.setProperty('--ac-markdown-label-max-height', height || 'none');
-            // The box itself is sized here, so the embed inside must not apply them again.
-            delete options.width;
-            delete options.height;
+            this.applyEdgeLabelSizing(host, edgeLabel, options);
             this.isolateFromCanvas(host);
         }
 
         const syncContainer = this.createSyncContainer(host);
         syncContainer.addClass('sync-inline');
-        if (options.seamless === true) syncContainer.addClass('sync-seamless');
-        else if (options.box === false) syncContainer.addClass('sync-no-box');
+        if (edgeLabel) {
+            // The box itself is sized on the host, so the embed inside must not double-apply embedHeight.
+            syncContainer.style.setProperty('--sync-embed-height', 'auto');
+        }
+        syncContainer._syncRawEmbedOptions = [rawOptions];
+        this.applyContainerStyleClasses(syncContainer, [options]);
 
-        await this.processEmbed(parsed, syncContainer, ctx, false, selfInfo, this.readEmbedChain(host), {
-            rawLine,
-            ordinal
-        });
+        await this.processEmbed(
+            { line: parsed.line, options, rawOptions },
+            syncContainer,
+            ctx,
+            false,
+            selfInfo,
+            this.readEmbedChain(host),
+            {
+                rawLine,
+                ordinal,
+                isEdgeLabel: Boolean(edgeLabel),
+                host,
+                edgeLabel,
+                syncContainer
+            }
+        );
     }
 
     /**
@@ -123,16 +225,17 @@ class EmbedManager {
             return;
         }
 
-        const parsedEmbeds = embedLines.map(line => this.parseEmbedOptions(line));
+        const parsedEmbeds = embedLines.map(line => {
+            const { line: cleanedLine, options: rawOptions } = this.parseEmbedOptions(line);
+            return {
+                line: cleanedLine,
+                rawOptions,
+                options: this.resolveEmbedOptions(rawOptions)
+            };
+        });
 
-        // {seamless:true} and {box:false} strip chrome from the block as a whole, so
-        // they only take effect when every embed in the block asks for it — one embed
-        // cannot remove a border it shares with its siblings.
-        if (parsedEmbeds.every(({ options }) => options.seamless === true)) {
-            syncContainer.addClass('sync-seamless');
-        } else if (parsedEmbeds.every(({ options }) => options.box === false)) {
-            syncContainer.addClass('sync-no-box');
-        }
+        syncContainer._syncRawEmbedOptions = parsedEmbeds.map(p => p.rawOptions);
+        this.applyContainerStyleClasses(syncContainer, parsedEmbeds.map(p => p.options));
 
         const estimatedHeight = embedLines.length * 200;
         syncContainer.style.minHeight = `${estimatedHeight}px`;
@@ -150,7 +253,8 @@ class EmbedManager {
         for (let i = 0; i < parsedEmbeds.length; i++) {
             await this.processEmbed(parsedEmbeds[i], syncContainer, ctx, i > 0, selfInfo, chain, {
                 rawLine: embedLines[i],
-                ordinal: ordinals[i]
+                ordinal: ordinals[i],
+                syncContainer
             });
         }
 
@@ -238,6 +342,19 @@ class EmbedManager {
         if (options['block-ids'] === false) {
             embedContainer.addClass('sync-hide-block-ids');
         }
+    }
+
+    clearMarkerOptions(embedContainer) {
+        embedContainer.removeClass(
+            'sync-hide-marker',
+            'sync-marker-bullet',
+            'sync-marker-text',
+            'sync-marker-indent',
+            'sync-hide-block-ids'
+        );
+        embedContainer.style.removeProperty('--sync-marker-text');
+        embedContainer.style.removeProperty('--sync-marker-text-width');
+        embedContainer.style.removeProperty('--sync-marker-shift');
     }
 
     /**
@@ -336,7 +453,9 @@ class EmbedManager {
 
     async processEmbed(parsedEmbed, container, ctx, addGap, selfInfo = null, chain = [], identity = {}) {
         try {
-            const { line: cleanedLine, options } = parsedEmbed;
+            const { line: cleanedLine } = parsedEmbed;
+            const rawOptions = parsedEmbed.rawOptions ?? parsedEmbed.options ?? {};
+            const options = parsedEmbed.rawOptions ? parsedEmbed.options : this.resolveEmbedOptions(rawOptions);
             const match = cleanedLine.match(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/);
             if (!match) return;
 
@@ -414,15 +533,34 @@ class EmbedManager {
             const placeholder = embedContainer.createDiv('sync-embed-placeholder');
             placeholder.setText(`Loading ${placeholderText}...`);
 
-            const renderAsCallout = options.callout !== undefined ? options.callout : this.plugin.settings.renderAsCallout;
+            const renderAsCallout = options.callout === true;
             if (renderAsCallout) embedContainer.addClass('is-callout-style');
+
+            const embedMeta = {
+                rawOptions,
+                isEdgeLabel: Boolean(identity.isEdgeLabel),
+                host: identity.host || null,
+                edgeLabel: identity.edgeLabel || null,
+                syncContainer: identity.syncContainer || container
+            };
 
             const observer = new IntersectionObserver((entries) => {
                 entries.forEach(entry => {
                     if (entry.isIntersecting) {
                         observer.disconnect();
                         requestAnimationFrame(() => {
-                            this.loadEmbed(embedContainer, file, section, displayAlias, ctx, placeholder, options, [...chain, embedKey], foldKey);
+                            this.loadEmbed(
+                                embedContainer,
+                                file,
+                                section,
+                                displayAlias,
+                                ctx,
+                                placeholder,
+                                options,
+                                [...chain, embedKey],
+                                foldKey,
+                                embedMeta
+                            );
                         });
                     }
                 });
@@ -439,8 +577,22 @@ class EmbedManager {
         }
     }
 
-    async loadEmbed(embedContainer, file, section, alias, ctx, placeholder, customOptions = {}, chain = [], foldKey = null) {
+    async loadEmbed(embedContainer, file, section, alias, ctx, placeholder, customOptions = {}, chain = [], foldKey = null, meta = {}) {
         try {
+            const rawOptions = meta.rawOptions || {};
+            const resolvedOptions = meta.rawOptions ? this.resolveEmbedOptions(rawOptions) : customOptions;
+
+            // Keep container styling in sync if settings changed while this lazy embed waited to intersect.
+            embedContainer.toggleClass('sync-seamless', resolvedOptions.seamless === true);
+            this.clearMarkerOptions(embedContainer);
+            this.applyMarkerOptions(embedContainer, resolvedOptions);
+            embedContainer.toggleClass('is-callout-style', resolvedOptions.callout === true);
+            if (Object.keys(resolvedOptions).length > 0) {
+                embedContainer.dataset.customOptions = JSON.stringify(resolvedOptions);
+            } else {
+                delete embedContainer.dataset.customOptions;
+            }
+
             const component = new Component();
             const leaf = new WorkspaceLeaf(this.plugin.app);
             component.load();
@@ -452,7 +604,12 @@ class EmbedManager {
                 alias,
                 component,
                 leaf,
-                customOptions,
+                customOptions: resolvedOptions,
+                rawOptions,
+                isEdgeLabel: Boolean(meta.isEdgeLabel),
+                host: meta.host || null,
+                edgeLabel: meta.edgeLabel || null,
+                syncContainer: meta.syncContainer || null,
                 sourcePath: ctx.sourcePath,
                 foldKey
             };
@@ -502,13 +659,20 @@ class EmbedManager {
             this.activeEmbeds.add(embedData);
 
             // Bare numbers are pixels: {height:300} = {height:300px}.
-            const height = toCssLength(customOptions.height);
-            const maxHeight = toCssLength(customOptions.maxHeight);
-            if (height) embedContainer.style.setProperty('--sync-embed-height', height);
-            if (maxHeight) embedContainer.style.setProperty('--sync-max-height', maxHeight);
-            if (customOptions.collapse === true) embedContainer.addClass('is-collapsed');
+            if (!embedData.isEdgeLabel && rawOptions.height !== undefined) {
+                const height = toCssLength(resolvedOptions.height);
+                if (height) embedContainer.style.setProperty('--sync-embed-height', height);
+            }
+            if (rawOptions.maxHeight !== undefined) {
+                const maxHeight = toCssLength(resolvedOptions.maxHeight);
+                if (maxHeight) embedContainer.style.setProperty('--sync-max-height', maxHeight);
+            }
 
-            const renderAsCallout = customOptions.callout !== undefined ? customOptions.callout : this.plugin.settings.renderAsCallout;
+            const renderAsCallout = resolvedOptions.callout === true;
+            if (resolvedOptions.collapse === true && renderAsCallout) {
+                embedContainer.addClass('is-collapsed');
+            }
+
             const headerTitle = alias || (section ? `${file.basename} > ${section}` : file.basename);
 
             if (section) {
@@ -530,10 +694,7 @@ class EmbedManager {
             }
 
             // UNIFIED HEADER/TITLE LOGIC
-            // A seamless embed is meant to read as if the text were typed into the host
-            // note, so it defaults to no title — {title:true} still forces one back on.
-            const defaultTitle = customOptions.seamless === true ? false : this.plugin.settings.showInlineTitle;
-            const userWantsTitle = customOptions.title !== undefined ? customOptions.title : defaultTitle;
+            const userWantsTitle = resolvedOptions.title === true;
             
             // Callouts ALWAYS generate a header (for folding). Normal embeds respect settings.
             if (renderAsCallout || userWantsTitle) {
@@ -552,8 +713,8 @@ class EmbedManager {
             ctx.addChild(component);
 
             // Only measurable now that the editor is on the page and has a font.
-            if (embedContainer.hasClass('sync-marker-text')) {
-                this.measureMarkerText(embedData, `${customOptions.marker} `);
+            if (embedContainer.hasClass('sync-marker-text') && resolvedOptions.marker) {
+                this.measureMarkerText(embedData, `${resolvedOptions.marker} `);
             }
 
             // The section viewport CSS was measured while this editor was still detached,
@@ -571,18 +732,46 @@ class EmbedManager {
         }
     }
 
+    getOwnHeaderElements(embedData) {
+        const viewEl = embedData.view?.containerEl;
+        if (!viewEl) return [];
+        const headers = [];
+        for (const child of Array.from(viewEl.children)) {
+            if (child.classList?.contains('sync-embed-header')) headers.push(child);
+        }
+        const viewContent = viewEl.querySelector(':scope > .view-content') || viewEl.querySelector('.view-content');
+        if (viewContent) {
+            for (const child of Array.from(viewContent.children)) {
+                if (child.classList?.contains('sync-embed-header')) headers.push(child);
+            }
+        }
+        return headers;
+    }
+
+    removeOwnHeaderUI(embedData) {
+        embedData._headerGen = (embedData._headerGen || 0) + 1;
+        for (const el of this.getOwnHeaderElements(embedData)) {
+            el.remove();
+        }
+    }
+
     setupHeaderUI(embedData, displayTitle, renderAsCallout, isSection) {
         const { view, file, section, containerEl } = embedData;
+        const gen = (embedData._headerGen || 0) + 1;
+        embedData._headerGen = gen;
 
         requestAnimationFrame(() => {
             setTimeout(() => {
+                if (embedData._headerGen !== gen || !containerEl?.isConnected) return;
+
                 // Completely kill the native title to prevent duplication
                 const titleEl = view.containerEl.querySelector('.inline-title');
                 if (titleEl) titleEl.style.display = 'none';
 
-                const viewContent = view.containerEl.querySelector('.view-content');
+                const viewContent = view.containerEl.querySelector(':scope > .view-content')
+                    || view.containerEl.querySelector('.view-content');
                 if (!viewContent) return;
-                if (view.containerEl.querySelector('.sync-embed-header')) return; // Prevent dupes
+                if (this.getOwnHeaderElements(embedData).length > 0) return; // Prevent dupes
 
                 const headerUI = document.createElement('div');
                 headerUI.className = 'sync-embed-header';
@@ -616,6 +805,93 @@ class EmbedManager {
                 }
             }, 100);
         });
+    }
+
+    refreshAllEmbeds() {
+        const s = this.plugin.settings;
+
+        if (typeof document !== 'undefined') {
+            document.querySelectorAll('.sync-container').forEach(container => {
+                const isEdgeHost = Boolean(container.closest('.sync-edge-host'));
+                container.style.setProperty(
+                    '--sync-embed-height',
+                    isEdgeHost ? 'auto' : (toCssLength(s.embedHeight) || 'auto')
+                );
+                container.style.setProperty('--sync-max-height', toCssLength(s.maxEmbedHeight) || 'none');
+                container.style.setProperty('--sync-gap', toCssLength(s.gapBetweenEmbeds) || '16px');
+
+                if (Array.isArray(container._syncRawEmbedOptions)) {
+                    const resolvedList = container._syncRawEmbedOptions.map(raw => this.resolveEmbedOptions(raw));
+                    this.applyContainerStyleClasses(container, resolvedList);
+                }
+            });
+        }
+
+        for (const embedData of this.activeEmbeds) {
+            const rawOptions = embedData.rawOptions || {};
+            const prev = embedData.customOptions || {};
+            const next = this.resolveEmbedOptions(rawOptions);
+            embedData.customOptions = next;
+
+            const { containerEl, file, section, alias } = embedData;
+            if (!containerEl) continue;
+
+            if (Object.keys(next).length > 0) {
+                containerEl.dataset.customOptions = JSON.stringify(next);
+            } else {
+                delete containerEl.dataset.customOptions;
+            }
+
+            if (embedData.isEdgeLabel && embedData.host && embedData.edgeLabel) {
+                this.applyEdgeLabelSizing(embedData.host, embedData.edgeLabel, next);
+            } else if (!embedData.isEdgeLabel && rawOptions.height !== undefined) {
+                const height = toCssLength(next.height);
+                if (height) containerEl.style.setProperty('--sync-embed-height', height);
+            } else {
+                containerEl.style.removeProperty('--sync-embed-height');
+            }
+
+            if (rawOptions.maxHeight !== undefined) {
+                const maxHeight = toCssLength(next.maxHeight);
+                if (maxHeight) containerEl.style.setProperty('--sync-max-height', maxHeight);
+            } else {
+                containerEl.style.removeProperty('--sync-max-height');
+            }
+
+            containerEl.toggleClass('sync-seamless', next.seamless === true);
+
+            this.clearMarkerOptions(containerEl);
+            this.applyMarkerOptions(containerEl, next);
+            if (containerEl.hasClass('sync-marker-text') && next.marker) {
+                this.measureMarkerText(embedData, `${next.marker} `);
+            }
+
+            const prevCallout = prev.callout === true;
+            const nextCallout = next.callout === true;
+            containerEl.toggleClass('is-callout-style', nextCallout);
+
+            if (!nextCallout) {
+                containerEl.removeClass('is-collapsed');
+            } else if (
+                prevCallout !== nextCallout ||
+                (rawOptions.collapse === undefined && prev.collapse !== next.collapse)
+            ) {
+                containerEl.toggleClass('is-collapsed', next.collapse === true);
+            }
+
+            const prevTitle = prev.title === true;
+            const nextTitle = next.title === true;
+            const prevHasHeader = prevCallout || prevTitle;
+            const nextHasHeader = nextCallout || nextTitle;
+
+            if (prevCallout !== nextCallout || prevHasHeader !== nextHasHeader) {
+                this.removeOwnHeaderUI(embedData);
+                if (nextHasHeader) {
+                    const headerTitle = alias || (section ? `${file.basename} > ${section}` : file.basename);
+                    this.setupHeaderUI(embedData, headerTitle, nextCallout, !!section);
+                }
+            }
+        }
     }
 
     hideProperties(embedData) {

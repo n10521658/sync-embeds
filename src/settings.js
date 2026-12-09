@@ -1,9 +1,11 @@
 const { PluginSettingTab, Setting, Notice } = require('obsidian');
+const { toCssLength } = require('./sync-links');
 
 class SyncEmbedsSettingTab extends PluginSettingTab {
     constructor(app, plugin) {
         super(app, plugin);
         this.plugin = plugin;
+        this.customFields = new Set();
     }
 
     display() {
@@ -12,151 +14,221 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
 
         containerEl.createEl('h2', { text: 'Sync Embeds Settings' });
 
-        // === APPEARANCE SECTION ===
-        containerEl.createEl('h3', { text: 'Appearance' });
-        
+        // === DEFAULT EMBED FLAGS SECTION ===
+        containerEl.createEl('h3', { text: 'Default Embed Flags' });
+        containerEl.createEl('p', {
+            cls: 'sync-settings-section-desc',
+            text: 'Default values applied when an embed omits a {flag:value} option. Any per-embed option still overrides these defaults.'
+        });
+
+        // 1. seamless
         new Setting(containerEl)
-            .setName('Render as callout')
-            .setDesc('Render embeds as callouts with sticky headers and collapse functionality')
+            .setName('Seamless (seamless)')
+            .setDesc('Default for {seamless}: dissolve the embed container so embedded text sits inline with the host note. Override with {seamless:false}.')
             .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.renderAsCallout)
+                .setValue(this.plugin.settings.defaultSeamless === true)
+                .onChange(async (value) => {
+                    this.plugin.settings.defaultSeamless = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        // 2. block-ids
+        new Setting(containerEl)
+            .setName('Show block IDs (block-ids)')
+            .setDesc('Default for {block-ids}: show trailing ^blockid markers inside embeds. Turn off to hide them by default; override with {block-ids:true}.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.defaultBlockIds !== false)
+                .onChange(async (value) => {
+                    this.plugin.settings.defaultBlockIds = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        // 3. box
+        new Setting(containerEl)
+            .setName('Show bounding box (box)')
+            .setDesc('Default for {box}: show the outer container border and padding when seamless is off. Override with {box:false}.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.defaultBox !== false)
+                .onChange(async (value) => {
+                    this.plugin.settings.defaultBox = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        // 4. title
+        new Setting(containerEl)
+            .setName('Show title (title)')
+            .setDesc('Default for {title}: display the note/section title header on embeds (not applicable when seamless hides titles unless set to always).')
+            .addDropdown(dropdown => {
+                const raw = this.plugin.settings.showInlineTitle;
+                const current = raw === 'always' ? 'always' : (raw === false ? 'false' : 'auto');
+                dropdown
+                    .addOption('auto', 'Show (hidden when seamless)')
+                    .addOption('always', 'Always show (including seamless)')
+                    .addOption('false', 'Hide')
+                    .setValue(current)
+                    .onChange(async (value) => {
+                        this.plugin.settings.showInlineTitle = value === 'always'
+                            ? 'always'
+                            : (value === 'false' ? false : true);
+                        await this.plugin.saveSettings();
+                    });
+            });
+
+        // 5. callout
+        new Setting(containerEl)
+            .setName('Render as callout (callout)')
+            .setDesc('Default for {callout}: render embeds as foldable callout cards with sticky headers.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.renderAsCallout === true)
                 .onChange(async (value) => {
                     this.plugin.settings.renderAsCallout = value;
                     await this.plugin.saveSettings();
                 }));
 
-        // Height presets + custom
+        // 6. collapse
         new Setting(containerEl)
-            .setName('Embed height')
-            .setDesc('Default height for embeds')
-            .addDropdown(dropdown => dropdown
-                .addOption('auto', 'Auto (fit content)')
-                .addOption('300px', 'Compact (300px)')
-                .addOption('500px', 'Normal (500px)')
-                .addOption('700px', 'Large (700px)')
-                .addOption('custom', 'Custom')
-                .setValue(this.getHeightPreset())
+            .setName('Start collapsed (collapse)')
+            .setDesc('Default for {collapse}: start embeds folded when callout style is active.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.defaultCollapse === true)
                 .onChange(async (value) => {
-                    if (value !== 'custom') {
-                        this.plugin.settings.embedHeight = value;
-                        await this.plugin.saveSettings();
-                        this.display(); // Refresh to hide custom input
-                    } else {
-                        this.display(); // Show custom input
-                    }
+                    this.plugin.settings.defaultCollapse = value;
+                    await this.plugin.saveSettings();
                 }));
 
-        // Show custom input if needed
-        if (this.getHeightPreset() === 'custom') {
-            new Setting(containerEl)
-                .setName('Custom height')
-                .setDesc('Enter a custom height (e.g., 450px, 60vh)')
-                .addText(text => text
-                    .setPlaceholder('e.g., 450px, 60vh')
-                    .setValue(this.plugin.settings.embedHeight)
+        // 7. height
+        this.addCssPresetSetting({
+            containerEl,
+            key: 'embedHeight',
+            name: 'Embed height (height)',
+            desc: 'Default for {height}: fixed height for embeds.',
+            presets: [
+                ['auto', 'Auto (fit content)'],
+                ['300px', 'Compact (300px)'],
+                ['500px', 'Normal (500px)'],
+                ['700px', 'Large (700px)'],
+            ],
+            allowKeywords: ['auto'],
+            customName: 'Custom height',
+            customDesc: 'Enter a CSS height or bare pixel number (e.g., 450px, 450, 60vh)',
+            placeholder: 'e.g., 450px, 60vh'
+        });
+
+        // 8. maxHeight
+        this.addCssPresetSetting({
+            containerEl,
+            key: 'maxEmbedHeight',
+            name: 'Maximum height (maxHeight)',
+            desc: 'Default for {maxHeight}: maximum height before scrolling.',
+            presets: [
+                ['none', 'None (no limit)'],
+                ['400px', 'Compact (400px)'],
+                ['600px', 'Normal (600px)'],
+                ['80vh', 'Large (80vh)'],
+            ],
+            allowKeywords: ['none'],
+            customName: 'Custom maximum height',
+            customDesc: 'Enter a CSS height or bare pixel number (e.g., 550px, 550, 70vh)',
+            placeholder: 'e.g., 550px, 70vh'
+        });
+
+        // 9. width
+        this.addCssPresetSetting({
+            containerEl,
+            key: 'defaultWidth',
+            name: 'Canvas edge label width (width)',
+            desc: 'Default for {width}: box width for embeds inside markdown canvas edge labels.',
+            presets: [
+                ['400px', 'Default (400px)'],
+                ['300px', 'Compact (300px)'],
+                ['500px', 'Wide (500px)'],
+                ['640px', 'Extra wide (640px)'],
+            ],
+            allowKeywords: [],
+            customName: 'Custom canvas edge label width',
+            customDesc: 'Enter a CSS width or bare pixel number (e.g., 450px, 450, 30rem)',
+            placeholder: 'e.g., 450px, 30rem'
+        });
+
+        // 10. marker
+        this.addMarkerDefaultSetting(containerEl);
+
+        // 11. marker-indent
+        new Setting(containerEl)
+            .setName('List marker indent (marker-indent)')
+            .setDesc('Default for {marker-indent}: shift embedded list lines by N levels (e.g., -1, 0, 1).')
+            .addText(text => {
+                text
+                    .setPlaceholder('0 (e.g., -1, 1)')
+                    .setValue(String(this.plugin.settings.defaultMarkerIndent ?? 0))
                     .onChange(async (value) => {
-                        if (this.validateCSSValue(value)) {
-                            this.plugin.settings.embedHeight = value;
+                        const trimmed = value.trim();
+                        if (/^[+-]?\d+$/.test(trimmed)) {
+                            text.inputEl.removeClass('sync-setting-invalid');
+                            this.plugin.settings.defaultMarkerIndent = parseInt(trimmed, 10);
+                            await this.plugin.saveSettings();
+                        } else {
+                            text.inputEl.addClass('sync-setting-invalid');
+                        }
+                    });
+
+                text.inputEl.addEventListener('blur', async () => {
+                    const trimmed = text.getValue().trim();
+                    if (trimmed === '') {
+                        text.setValue('0');
+                        text.inputEl.removeClass('sync-setting-invalid');
+                        if (this.plugin.settings.defaultMarkerIndent !== 0) {
+                            this.plugin.settings.defaultMarkerIndent = 0;
                             await this.plugin.saveSettings();
                         }
-                    }));
-        }
-
-        // Max height presets + custom
-        new Setting(containerEl)
-            .setName('Maximum height')
-            .setDesc('Maximum height before scrolling')
-            .addDropdown(dropdown => dropdown
-                .addOption('none', 'None (no limit)')
-                .addOption('400px', 'Compact (400px)')
-                .addOption('600px', 'Normal (600px)')
-                .addOption('80vh', 'Large (80vh)')
-                .addOption('custom', 'Custom')
-                .setValue(this.getMaxHeightPreset())
-                .onChange(async (value) => {
-                    if (value !== 'custom') {
-                        this.plugin.settings.maxEmbedHeight = value;
-                        await this.plugin.saveSettings();
-                        this.display();
-                    } else {
-                        this.display();
+                    } else if (!/^[+-]?\d+$/.test(trimmed)) {
+                        text.inputEl.addClass('sync-setting-invalid');
+                        new Notice('Invalid marker indent. Enter a whole number like 0, 1, or -1.');
                     }
+                });
+            });
+
+        // 12. readingMode
+        new Setting(containerEl)
+            .setName('Open notes in reading mode (readingMode)')
+            .setDesc('Default for {readingMode}: open notes containing sync embeds in reading mode, returning to live preview when you leave. Per-embed {readingMode:true/false} overrides this.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.openSyncNotesInReadingMode === true)
+                .onChange(async (value) => {
+                    this.plugin.settings.openSyncNotesInReadingMode = value;
+                    await this.plugin.saveSettings();
                 }));
 
-        // Show custom input if needed
-        if (this.getMaxHeightPreset() === 'custom') {
-            new Setting(containerEl)
-                .setName('Custom maximum height')
-                .setDesc('Enter a custom maximum height (e.g., 550px, 70vh)')
-                .addText(text => text
-                    .setPlaceholder('e.g., 550px, 70vh')
-                    .setValue(this.plugin.settings.maxEmbedHeight)
-                    .onChange(async (value) => {
-                        if (this.validateCSSValue(value)) {
-                            this.plugin.settings.maxEmbedHeight = value;
-                            await this.plugin.saveSettings();
-                        }
-                    }));
-        }
+        // 13. sync-embed
+        new Setting(containerEl)
+            .setName('Sync markdown embeds inline (sync-embed)')
+            .setDesc('Default for {sync-embed}: render standard ![[Note]] embeds outside sync blocks as live sync embeds. Override per link with {sync-embed:false}.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.defaultSyncEmbed === true)
+                .onChange(async (value) => {
+                    this.plugin.settings.defaultSyncEmbed = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        // === APPEARANCE SECTION ===
+        containerEl.createEl('h3', { text: 'Appearance' });
 
         // Gap presets + custom
-        new Setting(containerEl)
-            .setName('Gap between embeds')
-            .setDesc('Spacing between multiple embeds in a sync block')
-            .addDropdown(dropdown => dropdown
-                .addOption('8px', 'Compact (8px)')
-                .addOption('16px', 'Normal (16px)')
-                .addOption('24px', 'Spacious (24px)')
-                .addOption('custom', 'Custom')
-                .setValue(this.getGapPreset())
-                .onChange(async (value) => {
-                    if (value !== 'custom') {
-                        this.plugin.settings.gapBetweenEmbeds = value;
-                        await this.plugin.saveSettings();
-                        this.display();
-                    } else {
-                        this.display();
-                    }
-                }));
-
-        // Show custom input if needed
-        if (this.getGapPreset() === 'custom') {
-            new Setting(containerEl)
-                .setName('Custom gap')
-                .setDesc('Enter a custom gap (e.g., 20px, 1.5rem)')
-                .addText(text => text
-                    .setPlaceholder('e.g., 20px, 1.5rem')
-                    .setValue(this.plugin.settings.gapBetweenEmbeds)
-                    .onChange(async (value) => {
-                        if (this.validateCSSValue(value)) {
-                            this.plugin.settings.gapBetweenEmbeds = value;
-                            await this.plugin.saveSettings();
-                        }
-                    }));
-        }
-
-        // === BEHAVIOR SECTION ===
-        containerEl.createEl('h3', { text: 'Behavior' });
-
-        new Setting(containerEl)
-            .setName('Collapse properties by default')
-            .setDesc('Hide frontmatter/properties in embeds by default')
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.collapsePropertiesByDefault)
-                .onChange(async (value) => {
-                    this.plugin.settings.collapsePropertiesByDefault = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName('Show inline title')
-            .setDesc('Display note title at the top of whole-note embeds (not applicable to section embeds or embeds with aliases)')
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.showInlineTitle)
-                .onChange(async (value) => {
-                    this.plugin.settings.showInlineTitle = value;
-                    await this.plugin.saveSettings();
-                }));
+        this.addCssPresetSetting({
+            containerEl,
+            key: 'gapBetweenEmbeds',
+            name: 'Gap between embeds',
+            desc: 'Spacing between multiple embeds in a sync block',
+            presets: [
+                ['8px', 'Compact (8px)'],
+                ['16px', 'Normal (16px)'],
+                ['24px', 'Spacious (24px)'],
+            ],
+            allowKeywords: [],
+            customName: 'Custom gap',
+            customDesc: 'Enter a custom gap or bare pixel number (e.g., 20px, 20, 1.5rem)',
+            placeholder: 'e.g., 20px, 1.5rem'
+        });
 
         new Setting(containerEl)
             .setName('Show focus highlight')
@@ -178,13 +250,16 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
+        // === BEHAVIOR SECTION ===
+        containerEl.createEl('h3', { text: 'Behavior' });
+
         new Setting(containerEl)
-            .setName('Open notes in reading mode')
-            .setDesc('Open notes that contain sync embeds in reading mode, returning to live preview when you leave. Per-embed {readingMode:true/false} overrides this.')
+            .setName('Collapse properties by default')
+            .setDesc('Hide frontmatter/properties in embeds by default')
             .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.openSyncNotesInReadingMode)
+                .setValue(this.plugin.settings.collapsePropertiesByDefault)
                 .onChange(async (value) => {
-                    this.plugin.settings.openSyncNotesInReadingMode = value;
+                    this.plugin.settings.collapsePropertiesByDefault = value;
                     await this.plugin.saveSettings();
                 }));
 
@@ -285,20 +360,23 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
             </ul>
 
             <p><strong>Per-Embed Custom Options:</strong></p>
+            <p><em>Defaults for all flags can be configured under <strong>Default Embed Flags</strong> above. Any option inside <code>{...}</code> overrides the default for that embed.</em></p>
             <ul>
                 <li><code>![[Note|Alias{height:500px}]]</code> - Custom height for this embed</li>
                 <li><code>![[Note|Alias{maxHeight:600px}]]</code> - Custom max height</li>
-                <li><code>![[Note|Alias{title:false}]]</code> - Hide title for this embed</li>
+                <li><code>![[Note|Alias{title:false}]]</code> - Show or hide title for this embed (<code>true</code> / <code>false</code>)</li>
                 <li><code>![[Note|Alias{collapse:true}]]</code> - Start embed in collapsed state (requires callout style)</li>
-                <li><code>![[Note|Alias{callout:true}]]</code> - Force callout style for this embed</li>
+                <li><code>![[Note|Alias{callout:true}]]</code> - Render as callout for this embed (<code>true</code> / <code>false</code>)</li>
                 <li><code>![[Note|Alias{height:400px,title:false}]]</code> - Multiple options</li>
-                <li><code>![[Note{box:false}]]</code> - Drop the bounding box, keep the padding</li>
+                <li><code>![[Note{box:false}]]</code> - Show or drop the bounding box while keeping padding (<code>true</code> / <code>false</code>)</li>
                 <li><code>![[Note{readingMode:true}]]</code> - Open the host note in reading mode;
                     it returns to live preview when you leave. If embeds disagree,
                     <code>true</code> wins over <code>false</code></li>
                 <li><code>![[Note#Header{seamless:true}]]</code> - Dissolve the block entirely, so the
-                    embedded text sits in the note as if it were typed there (also hides the title
-                    unless you add <code>title:true</code>)</li>
+                    embedded text sits in the note as if it were typed there (defaults to
+                    <code>true</code>; use <code>seamless:false</code> to show the container, and
+                    <code>title:true</code> to show a title while seamless)</li>
+                <li><code>![[Note{sync-embed:true}]]</code> / <code>![[Note{sync-embed:false}]]</code> - Force inline sync rendering on or off outside a sync block</li>
             </ul>
             <p><em>Note: Options go inside curly braces before the closing ]]. An alias is optional —
             <code>![[Note#Header{seamless:true,marker:1.}]]</code> works too. <code>box</code> and
@@ -310,12 +388,13 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
                 <li><code>![[Note#^blockid{marker:1.}]]</code> - Replace the item's bullet with the literal text <code>1.</code></li>
                 <li><code>![[Note#^blockid{marker:-}]]</code> - Replace it with a normal bullet</li>
                 <li><code>![[Note#^blockid{marker:false}]]</code> - Strip the bullet entirely</li>
+                <li><code>![[Note#^blockid{marker:true}]]</code> - Keep the source marker (overrides a default marker setting)</li>
                 <li><code>![[Note#^blockid{marker-indent:-1}]]</code> - Re-nest every list line one
                     level out; <code>marker-indent:1</code> nests them one level in. Lines already at
                     the top level stay there, so an over-negative value just flattens the list. Does
                     nothing on an embed with no list markers in it</li>
-                <li><code>![[Note#^blockid{block-ids:false}]]</code> - Hide the trailing
-                    <code>^blockid</code> tags in the embed</li>
+                <li><code>![[Note#^blockid{block-ids:true}]]</code> / <code>{block-ids:false}</code> - Show or hide the trailing
+                    <code>^blockid</code> tags in the embed (hidden by default)</li>
             </ul>
             <p><em>Note: marker options restyle every list line in the embed, so they suit
             single-item block embeds rather than sections containing whole lists.</em></p>
@@ -384,7 +463,8 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
                 .setWarning()
                 .onClick(async () => {
                     if (confirm('Are you sure you want to reset all settings to defaults?')) {
-                        Object.assign(this.plugin.settings, this.plugin.DEFAULT_SETTINGS);
+                        Object.assign(this.plugin.settings, { ...this.plugin.DEFAULT_SETTINGS });
+                        this.customFields.clear();
                         await this.plugin.saveSettings();
                         this.display();
                         new Notice('Settings reset to defaults');
@@ -392,44 +472,139 @@ class SyncEmbedsSettingTab extends PluginSettingTab {
                 }));
     }
 
-    // Helper methods for presets
-    getHeightPreset() {
-        const value = this.plugin.settings.embedHeight;
-        if (['auto', '300px', '500px', '700px'].includes(value)) {
-            return value;
+    addCssPresetSetting({
+        containerEl,
+        key,
+        name,
+        desc,
+        presets,
+        allowKeywords = [],
+        customName,
+        customDesc,
+        placeholder
+    }) {
+        const rawValue = this.plugin.settings[key];
+        const presetValues = presets.map(([value]) => value);
+        const isCustom = this.customFields.has(key) || !presetValues.includes(rawValue);
+
+        new Setting(containerEl)
+            .setName(name)
+            .setDesc(desc)
+            .addDropdown(dropdown => {
+                for (const [value, label] of presets) {
+                    dropdown.addOption(value, label);
+                }
+                dropdown.addOption('custom', 'Custom');
+                dropdown
+                    .setValue(isCustom ? 'custom' : rawValue)
+                    .onChange(async (value) => {
+                        if (value !== 'custom') {
+                            this.customFields.delete(key);
+                            this.plugin.settings[key] = value;
+                            await this.plugin.saveSettings();
+                        } else {
+                            this.customFields.add(key);
+                        }
+                        this.display();
+                    });
+            });
+
+        if (isCustom) {
+            new Setting(containerEl)
+                .setName(customName)
+                .setDesc(customDesc)
+                .addText(text => {
+                    text
+                        .setPlaceholder(placeholder)
+                        .setValue(String(rawValue ?? ''))
+                        .onChange(async (value) => {
+                            const normalized = this.normalizeCssValue(value, allowKeywords);
+                            const valid = normalized !== null;
+                            text.inputEl.toggleClass('sync-setting-invalid', !valid);
+                            if (valid) {
+                                this.plugin.settings[key] = normalized;
+                                await this.plugin.saveSettings();
+                            }
+                        });
+
+                    text.inputEl.addEventListener('blur', () => {
+                        const raw = text.getValue();
+                        const normalized = this.normalizeCssValue(raw, allowKeywords);
+                        if (normalized === null) {
+                            text.inputEl.addClass('sync-setting-invalid');
+                            const keywordHint = allowKeywords.length > 0
+                                ? `, or ${allowKeywords.map(k => `"${k}"`).join('/')}`
+                                : '';
+                            new Notice(`Invalid CSS value. Use units like px, em, rem, vh, vw, %, a bare pixel number${keywordHint}.`);
+                        } else {
+                            text.inputEl.removeClass('sync-setting-invalid');
+                            if (normalized !== raw.trim()) {
+                                text.setValue(normalized);
+                            }
+                        }
+                    });
+                });
         }
-        return 'custom';
     }
 
-    getMaxHeightPreset() {
-        const value = this.plugin.settings.maxEmbedHeight;
-        if (['none', '400px', '600px', '80vh'].includes(value)) {
-            return value;
+    addMarkerDefaultSetting(containerEl) {
+        const raw = this.plugin.settings.defaultMarker;
+        const normalized = raw === false
+            ? 'none'
+            : (raw === true || raw === undefined ? '' : String(raw));
+        const presetValues = ['', 'none', '-'];
+        const isCustom = this.customFields.has('defaultMarker') || !presetValues.includes(normalized);
+
+        new Setting(containerEl)
+            .setName('List marker (marker)')
+            .setDesc('Default for {marker}: control how list item bullets/numbers display in embeds. Override with {marker:true} to keep source markers.')
+            .addDropdown(dropdown => dropdown
+                .addOption('', 'Keep source marker')
+                .addOption('none', 'Hide marker')
+                .addOption('-', 'Standard bullet')
+                .addOption('custom', 'Custom text')
+                .setValue(isCustom ? 'custom' : normalized)
+                .onChange(async (value) => {
+                    if (value !== 'custom') {
+                        this.customFields.delete('defaultMarker');
+                        this.plugin.settings.defaultMarker = value;
+                        await this.plugin.saveSettings();
+                    } else {
+                        this.customFields.add('defaultMarker');
+                        if (presetValues.includes(normalized)) {
+                            this.plugin.settings.defaultMarker = '';
+                            await this.plugin.saveSettings();
+                        }
+                    }
+                    this.display();
+                }));
+
+        if (isCustom) {
+            new Setting(containerEl)
+                .setName('Custom list marker text')
+                .setDesc('Literal marker text to display before list items (e.g., 1., *, •). Leave blank to keep source markers.')
+                .addText(text => text
+                    .setPlaceholder('e.g., 1., *, •')
+                    .setValue(presetValues.includes(normalized) ? '' : normalized)
+                    .onChange(async (value) => {
+                        this.plugin.settings.defaultMarker = value.trim();
+                        await this.plugin.saveSettings();
+                    }));
         }
-        return 'custom';
     }
 
-    getGapPreset() {
-        const value = this.plugin.settings.gapBetweenEmbeds;
-        if (['8px', '16px', '24px'].includes(value)) {
-            return value;
-        }
-        return 'custom';
+    normalizeCssValue(value, allowKeywords = []) {
+        if (value === undefined || value === null) return null;
+        const trimmed = String(value).trim();
+        if (!trimmed) return null;
+        if (allowKeywords.includes(trimmed)) return trimmed;
+        if (/^\d+(\.\d+)?$/.test(trimmed)) return toCssLength(trimmed);
+        if (/^\d+(\.\d+)?(px|em|rem|vh|vw|%)$/.test(trimmed)) return trimmed;
+        return null;
     }
 
     validateCSSValue(value) {
-        // Basic validation for CSS length values
-        if (!value || value.trim() === '') return false;
-        
-        // Allow common CSS units
-        const validPattern = /^(auto|none|\d+(\.\d+)?(px|em|rem|vh|vw|%))$/;
-        const isValid = validPattern.test(value.trim());
-        
-        if (!isValid) {
-            new Notice('Invalid CSS value. Use units like: px, em, rem, vh, vw, %, or "auto"/"none"');
-        }
-        
-        return isValid;
+        return this.normalizeCssValue(value, ['auto', 'none']) !== null;
     }
 }
 

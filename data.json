@@ -1,9 +1,17 @@
 {
   "embedHeight": "auto",
   "maxEmbedHeight": "none",
+  "defaultWidth": "400px",
   "collapsePropertiesByDefault": true,
   "showInlineTitle": true,
   "renderAsCallout": false,
+  "defaultCollapse": false,
+  "defaultBox": true,
+  "defaultSeamless": true,
+  "defaultBlockIds": false,
+  "defaultMarker": "",
+  "defaultMarkerIndent": 0,
+  "defaultSyncEmbed": false,
   "enableCommandInterception": true,
   "gapBetweenEmbeds": "16px",
   "lazyLoadThreshold": "100px",
@@ -11,5 +19,6 @@
   "showHeaderHints": true,
   "hideLinkedMentions": true,
   "openSyncNotesInReadingMode": false,
+  "updateLinksOnRename": true,
   "debugMode": false
 }
